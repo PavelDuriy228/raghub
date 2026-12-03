@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="RAG Hub. Источники знаний, поиск с цитатами и контроль доступа.">
+  <title>RAG Hub · Платформа знаний</title>
+  <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <div class="shell" id="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Основная навигация">
+      <a class="brand" href="#overview">
+        <img src="/assets/mark.svg" alt="" width="38" height="38">
+        <span class="brand-text"><strong>RAG Hub</strong><small>Платформа знаний</small></span>
+      </a>
+      <nav id="navigation"></nav>
+      <div class="sidebar-footer" id="session"></div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar" id="topbar"></header>
+      <main class="content" id="main" aria-busy="true">
+        <p class="muted">Загрузка платформы…</p>
+      </main>
+    </div>
+  </div>
+  <dialog id="modal"></dialog>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

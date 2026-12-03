@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!requirements.txt
+!raghub
+!raghub/**
+raghub/**/__pycache__

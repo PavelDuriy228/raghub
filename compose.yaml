@@ -1,0 +1,31 @@
+name: raghub
+
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:${RAGHUB_PORT:-8000}:8000"
+    environment:
+      RAGHUB_DEMO: "${RAGHUB_DEMO:-1}"
+      RAGHUB_DATABASE: /data/hub.sqlite3
+      RAGHUB_ADMIN_KEY: "${RAGHUB_ADMIN_KEY:-}"
+      RAGHUB_MODEL_URL: "${RAGHUB_MODEL_URL:-}"
+      RAGHUB_MODEL_KEY: "${RAGHUB_MODEL_KEY:-}"
+      RAGHUB_CHAT_MODEL: "${RAGHUB_CHAT_MODEL:-}"
+      RAGHUB_EMBEDDING_MODEL: "${RAGHUB_EMBEDDING_MODEL:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - hub-data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 30s
+
+volumes:
+  hub-data:
+    name: "raghub_data_${RAGHUB_DEMO:-1}"
