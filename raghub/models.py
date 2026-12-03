@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 Role = Literal["admin", "owner", "security", "agent", "user"]
-SourceKind = Literal["google_docs", "github", "upload"]
+SourceKind = Literal["google_docs", "google_drive", "github", "upload"]
 Scope = Literal["index", "response", "both"]
 Action = Literal["label", "last4", "remove", "hash"]
 
@@ -100,6 +100,27 @@ class GrantInput(Input):
     source_id: str = Field(max_length=80)
     search: bool
     read: bool
+
+
+class AccessCheckInput(Input):
+    principal_id: str = Field(min_length=1, max_length=80)
+    source_id: str = Field(min_length=1, max_length=80)
+    user_id: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class AccessDecision(BaseModel):
+    source_id: str
+    principal_id: str | None = None
+    action: Literal["search", "read"]
+    decision: Literal["allow", "deny"]
+    reason: Literal["explicit_grant", "default_deny", "source_unavailable"]
+    rule: str
+
+
+class AccessCheckResult(BaseModel):
+    search: bool
+    read: bool
+    decisions: list[AccessDecision]
 
 
 class FeedbackInput(Input):

@@ -1,13 +1,18 @@
 import {
-  $, $$, api, canManage, date, empty, esc, icon, kinds, number, option,
+  $, $$, api, canAudit, canManage, date, empty, esc, icon, kinds, number, option,
   page, pill, put, refresh, run, showModal, modal, sourceIcon, state, statusPill, toast,
 } from "./ui.js";
+import {driveFields, wireDriveFields} from "./google-drive.js";
 
 const descriptions = {
+  google_drive: "Google Docs и другие файлы. Вход через Google и импорт по ссылке",
   google_docs: "Документы и таблицы по ID с OAuth-токеном",
   github: "Документация и файлы из ветки репозитория",
   upload: "Загрузка PDF, DOCX, Markdown, TXT и HTML",
 };
+const MAX_UPLOAD_FILES = 50;
+const UPLOAD_BATCH_SIZE = 5;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 function sourceRows(sources, actions) {
   return sources.map(item => `
@@ -15,7 +20,8 @@ function sourceRows(sources, actions) {
       <td><div class="table-title">${sourceIcon(item.kind)}
         <div><strong class="wrap">${esc(item.name)}</strong><small>${esc(kinds[item.kind])}${item.fixture ? " · Демо" : ""}</small></div>
       </div></td>
-      <td>${statusPill(item.status)}${item.detail ? '<p class="small muted wrap">' + esc(item.detail) + '</p>' : ""}</td>
+      <td>${statusPill(item.status)}${item.detail ? '<p class="small muted wrap">' + esc(item.detail) + '</p>' : ""}
+        ${item.status === "error" && item.last_sync ? '<p class="small muted">Доступен последний успешный индекс</p>' : ""}</td>
       <td>${number(item.documents)}</td>
       <td>${number(item.chunks)}</td>
       <td class="nowrap">${date(item.last_sync)}</td>
@@ -24,6 +30,7 @@ function sourceRows(sources, actions) {
           ${icon(item.kind === "upload" && !item.fixture ? "upload" : "sync")}
           ${item.kind === "upload" && !item.fixture ? "Загрузить" : "Синхронизировать"}
         </button>` : ""}
+        ${canAudit() ? `<a class="btn ghost compact" href="#access/${encodeURIComponent(item.id)}" aria-label="Права доступа к источнику ${esc(item.name)}">Права</a>` : ""}
       </div></td>` : ""}
     </tr>`).join("");
 }
@@ -132,7 +139,7 @@ export async function sources(ticket) {
   const items = await api(canManage() ? "/admin/sources" : "/sources");
   if (!put(ticket, `${page("Источники", "Подключайте документы и обновляйте индекс знаний.", canManage() ? connectButton() : "")}
     <section class="panel"><div class="panel-head"><div><h2>Подключения</h2><p>${items.length} в текущем рабочем пространстве</p></div></div>
-    ${sourceTable(items, canManage())}</section>`)) return;
+    ${sourceTable(items, canManage() || canAudit())}</section>`)) return;
   if ($("#new-source")) $("#new-source").onclick = wizard;
   $$("[data-sync]").forEach(btn => {
     btn.onclick = () => syncSource(items.find(item => item.id === btn.dataset.sync), btn);
@@ -140,12 +147,13 @@ export async function sources(ticket) {
 }
 
 function connectorFields(kind) {
+  if (kind === "google_drive") return driveFields(true);
   if (kind === "google_docs") return `<label class="field">Документы Google Docs
     <textarea name="documents" rows="3" placeholder="ID или ссылка на документ" required></textarea>
     <small>Один документ на строку. До 12 документов.</small>
   </label><label class="field">OAuth-токен для чтения
     <input name="token" type="password" autocomplete="off" required placeholder="Токен доступа">
-    <small>Токен используется для этого запроса.</small>
+    <small>Токен используется для этого запроса. Для входа через Google выберите Google Drive на предыдущем шаге.</small>
   </label>`;
   if (kind === "github") return `<div class="form-grid two">
     <label class="field">Репозиторий<input name="repository" placeholder="owner/repository" required maxlength="200"></label>
@@ -156,12 +164,16 @@ function connectorFields(kind) {
 
 function uploadField() {
   return `<label class="field">Файлы<input required name="files" type="file" multiple accept=".pdf,.docx,.md,.txt,.html,.htm">
-    <small>До 5 файлов, не более 5 МБ на файл. Повторная загрузка имени создаёт версию документа.</small></label>`;
+    <small>До ${MAX_UPLOAD_FILES} файлов, не более 5 МБ на файл. Изменённый файл с тем же именем обновляет документ.</small></label>
+    <p class="small muted" data-upload-progress role="status" hidden></p>`;
 }
 
 function sourceConfig(form, kind) {
   const fields = new FormData(form);
   const data = {kind, name: String(fields.get("name") || "")};
+  if (kind === "google_drive") {
+    data.document_ids = String(fields.get("documents") || "").split(/[\n,]+/).map(value => value.trim()).filter(Boolean);
+  }
   if (kind === "google_docs") {
     data.document_ids = String(fields.get("documents")).split(/[\n,]+/).map(entry => {
       const value = entry.trim();
@@ -175,15 +187,50 @@ function sourceConfig(form, kind) {
   return {data, token: String(fields.get("token") || "")};
 }
 
-async function importSource(id, kind, form) {
-  const path = "/admin/sources/" + encodeURIComponent(id);
-  const values = new FormData(form);
-  if (kind === "upload") {
-    const uploads = new FormData();
-    values.getAll("files").forEach(file => uploads.append("files", file));
-    return api(path + "/upload", {method: "POST", form: uploads});
+function uploadFiles(form) {
+  const files = [...$("[name=files]", form).files];
+  if (!files.length || files.length > MAX_UPLOAD_FILES) {
+    throw new Error("Выберите от 1 до " + MAX_UPLOAD_FILES + " файлов.");
   }
-  return api(path + "/sync", {method: "POST", data: {token: String(values.get("token") || "")}});
+  if (new Set(files.map(file => file.name)).size !== files.length) {
+    throw new Error("Выберите файлы с разными именами.");
+  }
+  const invalid = files.find(file => !file.size || file.size > MAX_UPLOAD_BYTES || !/\.(pdf|docx|md|txt|html?)$/i.test(file.name));
+  if (invalid) throw new Error("Проверьте размер и формат файла «" + invalid.name + "».");
+  return files;
+}
+
+async function importSource(id, kind, form, files) {
+  const path = "/admin/sources/" + encodeURIComponent(id);
+  if (kind !== "upload") {
+    const token = String(new FormData(form).get("token") || "");
+    return api(path + "/sync", {method: "POST", data: {token}});
+  }
+  const field = $("[name=files]", form);
+  const progress = $("[data-upload-progress]", form);
+  progress.hidden = false;
+  field.disabled = true;
+  let uploaded = 0;
+  let result;
+  try {
+    while (uploaded < files.length) {
+      if (!modal.open || !form.isConnected) return null;
+      progress.textContent = `Загружено ${uploaded} из ${files.length}`;
+      const batch = files.slice(uploaded, uploaded + UPLOAD_BATCH_SIZE);
+      const uploads = new FormData();
+      batch.forEach(file => uploads.append("files", file));
+      result = await api(path + "/upload", {method: "POST", form: uploads});
+      uploaded += batch.length;
+    }
+    return result;
+  } catch (error) {
+    const last = Math.min(uploaded + UPLOAD_BATCH_SIZE, files.length);
+    progress.textContent += `. Проверьте файлы ${uploaded + 1}–${last} и повторите загрузку.`;
+    refresh();
+    throw error;
+  } finally {
+    field.disabled = false;
+  }
 }
 
 function wizard() {
@@ -215,6 +262,7 @@ function wizard() {
       </div>
     </form>`);
     const form = $("form", body);
+    if (kind === "google_drive") wireDriveFields(form);
     $("#source-back", form).onclick = first;
     const check = $("#source-check", form);
     if (check) check.onclick = () => {
@@ -230,6 +278,7 @@ function wizard() {
       event.preventDefault();
       const submit = event.submitter;
       run(submit, form, async () => {
+        const files = kind === "upload" ? uploadFiles(form) : null;
         if (!connected) {
           connected = await api("/admin/sources", {method: "POST", data: sourceConfig(form, kind).data});
           $("input[name=name]", form).readOnly = true;
@@ -238,7 +287,11 @@ function wizard() {
           submit.textContent = "Повторить загрузку";
           refresh();
         }
-        const result = await importSource(connected.id, kind, form);
+        const result = await importSource(connected.id, kind, form, files);
+        if (!result || !modal.open || !form.isConnected) {
+          refresh();
+          return;
+        }
         toast("Индекс обновлён. Документов: " + result.documents);
         modal.close();
         location.hash = "#sources";
@@ -251,26 +304,35 @@ function wizard() {
 
 function syncSource(item, button) {
   const runImport = async form => {
-    const result = await importSource(item.id, item.fixture ? "fixture" : item.kind, form);
-    toast("Индекс обновлён. Документов: " + result.documents);
+    const kind = item.fixture ? "fixture" : item.kind;
+    const files = kind === "upload" ? uploadFiles(form) : null;
+    const result = await importSource(item.id, kind, form, files);
+    if (result) toast("Индекс обновлён. Документов: " + result.documents);
     refresh();
   };
   if (item.fixture) return run(button, null, () => runImport(document.createElement("form")));
   const body = showModal("Обновить источник", `<form class="form-grid">
     <p class="muted">${esc(item.name)}</p>
-    ${item.kind === "upload" ? uploadField() : `<label class="field">Токен доступа
-      <input type="password" name="token" autocomplete="off" ${item.kind === "google_docs" ? "required" : ""}>
-      <small>${item.kind === "github" ? "Можно оставить пустым для публичного репозитория." : "OAuth-токен с правом чтения документов."}</small>
-    </label>`}
+    ${syncFields(item.kind)}
     <p class="form-error" role="alert"></p>
     <div class="modal-foot"><button class="btn primary" type="submit">Обновить индекс</button></div>
   </form>`);
   const form = $("form", body);
+  if (item.kind === "google_drive") wireDriveFields(form);
   form.onsubmit = event => {
     event.preventDefault();
     run(event.submitter, form, async () => {
       await runImport(form);
-      modal.close();
+      if (form.isConnected && modal.open) modal.close();
     });
   };
+}
+
+function syncFields(kind) {
+  if (kind === "google_drive") return driveFields();
+  if (kind === "upload") return uploadField();
+  return `<label class="field">Токен доступа
+    <input type="password" name="token" autocomplete="off" ${kind === "google_docs" ? "required" : ""}>
+    <small>${kind === "github" ? "Можно оставить пустым для публичного репозитория." : "OAuth-токен с правом чтения документов."}</small>
+  </label>`;
 }

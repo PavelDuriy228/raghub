@@ -98,6 +98,39 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(response.status_code, 204)
         self.assertEqual(self.answer(question, headers=ENGINEER, source="demo-github")["status"], "no_answer")
 
+    def test_access_check_uses_real_policy_without_granting_rights(self):
+        path = BASE + "/admin/access/check"
+        data = {"source_id": "demo-github", "principal_id": "demo-agent", "user_id": "demo-guest"}
+        self.assertEqual(self.client.post(path, headers=GUEST, json=data).status_code, 403)
+        denials = self.client.get(BASE + "/admin/dashboard", headers=SECURITY).json()["denials"]
+        denied = self.client.post(path, headers=SECURITY, json=data)
+        self.assertEqual(denied.status_code, 200)
+        self.assertFalse(denied.json()["search"])
+        self.assertFalse(denied.json()["read"])
+        self.assertEqual(
+            {(item["principal_id"], item["reason"]) for item in denied.json()["decisions"]},
+            {("demo-agent", "explicit_grant"), ("demo-guest", "default_deny")},
+        )
+        self.assertEqual(self.client.get(BASE + "/admin/dashboard", headers=SECURITY).json()["denials"], denials)
+        audit = self.client.get(BASE + "/admin/audit", headers=SECURITY).json()
+        entry = next(item for item in audit if item["operation"] == "grant.check")
+        self.assertEqual(entry["actor_id"], "demo-security")
+        self.assertEqual(entry["decisions"], denied.json()["decisions"])
+        self.assertEqual(self.client.post(path, headers=SECURITY, json={**data, "user_id": None}).status_code, 422)
+        self.assertEqual(self.client.get(BASE + "/sources", headers=GUEST).json()[0]["id"], "demo-files")
+        response = self.client.put(BASE + "/admin/access", headers=SECURITY, json={
+            "principal_id": "demo-guest", "source_id": "demo-github", "search": True, "read": False,
+        })
+        self.assertEqual(response.status_code, 204)
+        checked = self.client.post(path, headers=SECURITY, json=data).json()
+        self.assertTrue(checked["search"])
+        self.assertFalse(checked["read"])
+        direct = self.client.post(path, headers=SECURITY, json={
+            "source_id": "demo-github", "principal_id": "demo-engineer",
+        }).json()
+        self.assertTrue(direct["search"])
+        self.assertTrue(direct["read"])
+
     def test_masking_upload_dedup_versions_and_audit(self):
         source_id = self.create_uploaded_source()
         path = BASE + "/admin/sources/" + source_id + "/upload"
@@ -148,6 +181,29 @@ class DemoTests(unittest.TestCase):
         self.assertNotIn(test_value, audit)
         self.assertNotIn("not-logged", audit)
 
+    def test_citation_stays_on_topic_when_redaction_removes_an_earlier_block(self):
+        source_id = self.create_uploaded_source()
+        expected = "Координата кристалла называется Северный Меридиан."
+        body = "НАЧАЛО_БЛОКА\n" + "Нейтральное описание пробного образца. " * 120 + "\nКОНЕЦ_БЛОКА\n\n" + expected
+        upload = self.client.post(BASE + f"/admin/sources/{source_id}/upload", headers=ADMIN, files={
+            "files": ("Справочник.txt", body.encode(), "text/plain"),
+        })
+        self.assertEqual(upload.status_code, 200)
+        question = "Как называется координата кристалла Северный Меридиан?"
+        original = self.answer(question, source=source_id, headers=GUEST)["citations"][0]
+        self.assertGreater(original["position"], 1)
+        rule = RuleInput(name="Перед цитатой", pattern=r"НАЧАЛО_БЛОКА[\s\S]+?КОНЕЦ_БЛОКА", action="remove")
+        self.assertEqual(self.client.post(BASE + "/admin/rules", headers=SECURITY, json=rule.model_dump()).status_code, 201)
+        answer = self.answer(question, source=source_id, headers=GUEST)
+        self.assertIn(expected, answer["answer"])
+        self.assertNotIn("Нейтральное описание", answer["answer"])
+        citation = answer["citations"][0]
+        self.assertEqual(citation["chunk_id"], original["chunk_id"])
+        self.assertEqual(citation["quote"], expected)
+        doc = self.client.get(BASE + "/documents/" + citation["document_id"], headers=GUEST).json()
+        self.assertIn(citation["quote"], doc["text"])
+        self.assertNotIn("КОНЕЦ_БЛОКА", doc["text"])
+
     def test_openapi_and_mcp_share_policy(self):
         spec = self.client.get("/openapi.json").json()
         self.assertTrue(spec["openapi"].startswith("3.1."))
@@ -194,12 +250,15 @@ class PrivateModeTests(unittest.TestCase):
             model_url="https://models.example.invalid/v1", chat_model="sample-chat", embedding_model="sample-embed",
         )
         token = "synthetic-oauth-credential"
+        authorized = True
 
         def connector(request):
             remote_calls.append(request)
             self.assertEqual(request.headers["Authorization"], f"Bearer {token}")
             self.assertEqual(request.url.params["includeTabsContent"], "true")
             self.assertEqual(request.url.host, "docs.googleapis.com")
+            if not authorized:
+                return httpx.Response(401)
             return httpx.Response(200, json={
                 "title": "Справочник орбиты",
                 "tabs": [{"documentTab": {"body": {"content": [{"paragraph": {"elements": [
@@ -248,6 +307,14 @@ class PrivateModeTests(unittest.TestCase):
         events = client.get(BASE + "/admin/audit", headers=headers)
         self.assertNotIn(token, events.text)
         self.assertEqual(next(row["tokens"] for row in events.json() if row["id"] == body["request_id"]), 41)
+        authorized = False
+        self.assertEqual(client.post(path + "/sync", headers=headers, json={"token": token}).status_code, 422)
+        sources = client.get(BASE + "/admin/sources", headers=headers).json()
+        self.assertEqual(sources[0]["status"], "error")
+        self.assertTrue(sources[0]["last_sync"])
+        document = client.get(BASE + "/documents/" + body["citations"][0]["document_id"], headers=headers)
+        self.assertEqual(document.status_code, 200)
+        self.assertIn("[EMAIL]", document.json()["text"])
 
 
 class ParsingAndMaskingTests(unittest.TestCase):

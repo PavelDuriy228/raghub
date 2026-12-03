@@ -71,7 +71,7 @@ def manages(session: Session, source) -> bool:
 def scope(connection, session: Session, action: str, source_ids: list[str] | None = None):
     if source_ids == []:
         return [], []
-    sources = connection.execute("SELECT id, status, last_sync FROM sources ORDER BY id").fetchall()
+    sources = connection.execute("SELECT id, last_sync FROM sources ORDER BY id").fetchall()
     wanted = set(source_ids) if source_ids is not None else None
     people = [session.actor] + ([session.user] if session.user else [])
     grants = {}
@@ -99,7 +99,8 @@ def scope(connection, session: Session, action: str, source_ids: list[str] | Non
                 "rule": f"grant:{person.id}:{source_id}:{action}" if permitted else "default-deny",
             })
             can_access &= permitted
-        if can_access and source["status"] in {"ready", "syncing"} and source["last_sync"]:
+        # A failed refresh leaves the previous committed index available.
+        if can_access and source["last_sync"]:
             allowed.append(source_id)
         elif can_access:
             decisions.append({

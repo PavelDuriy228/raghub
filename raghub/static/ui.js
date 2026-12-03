@@ -25,6 +25,7 @@ const paths = {
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   sync: '<path d="M20 6v5h-5M4 18v-5h5m-4.8-2a8 8 0 0 1 13.5-4.9L20 9M4 15l2.3 2.9A8 8 0 0 0 19.8 13"/>',
+  google_drive: '<path d="M9 4h6l6 10-3 5H6l-3-5L9 4Zm0 0 6 10m0-10-6 10m-6 0h18m-12 0-3 5m9-5 3 5"/>',
   google_docs: '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>',
   github: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9v1a5 5 0 0 1-5 5H6"/>',
   upload: '<path d="M4 20h16v-6h-4l-2 2h-4l-2-2H4zM12 3v9m-4-5 4-4 4 4"/>',
@@ -47,7 +48,7 @@ export function esc(value = "") {
   })[char]);
 }
 
-export const kinds = {google_docs: "Google Docs", github: "GitHub", upload: "Файлы"};
+export const kinds = {google_drive: "Google Drive", google_docs: "Google Docs", github: "GitHub", upload: "Файлы"};
 export const roles = {admin: "Администратор", owner: "Владелец знаний", security: "Специалист ИБ", agent: "Агент", user: "Пользователь"};
 export const scopeNames = {both: "Индекс и выдача", index: "Индекс", response: "Выдача"};
 export const actionNames = {label: "Замена меткой", last4: "Последние 4 символа", remove: "Удаление", hash: "Хеширование"};

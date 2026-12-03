@@ -69,7 +69,7 @@ class Telemetry:
         requests = answers = cited = no_answer = masks = denials = 0
         for row in rows:
             point = series.get(row["ts"][:10])
-            if not point:
+            if not point or row["operation"] == "grant.check":
                 continue
             denied = any(item["decision"] == "deny" for item in json.loads(row["decisions"]))
             denied |= row["outcome"] == "denied"

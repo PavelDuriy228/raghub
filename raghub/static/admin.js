@@ -11,11 +11,31 @@ function accessCell(person, source, grant) {
   </div></td>`;
 }
 
-export async function access(ticket) {
+export async function access(ticket, sourceId) {
   const data = await api("/admin/access");
   const button = isAdmin() ? `<button type="button" class="btn primary" id="new-principal">${icon("plus")}Создать участника</button>` : "";
   const grants = new Map(data.grants.map(item => [item.principal_id + ":" + item.source_id, item]));
-  if (!put(ticket, `${page("Права доступа", "Доступ задаётся к каждому источнику. Для агента действуют пересечение его прав и прав пользователя.", button)}
+  const active = data.principals.filter(person => person.active);
+  if (!put(ticket, `${page("Права доступа", "Доступ задаётся к каждому источнику. Для агента действует пересечение его прав и прав пользователя.", button)}
+    ${data.sources.length ? `<section class="panel panel-pad">
+      <form class="form-grid" id="access-check">
+        <h2>Проверить доступ</h2>
+        <div class="form-grid two">
+          <label class="field">Источник<select name="source_id" required>
+            ${option("", "Выберите источник", "")}${data.sources.map(source => option(source.id, source.name, sourceId)).join("")}
+          </select></label>
+          <label class="field">Участник<select name="principal_id" required>
+            ${option("", "Выберите участника", "")}${active.map(person => option(person.id, person.name + " · " + roles[person.role])).join("")}
+          </select></label>
+        </div>
+        <label class="field" id="access-user" hidden>От имени пользователя<select name="user_id" required disabled>
+          ${option("", "Выберите пользователя", "")}${active.filter(person => person.role === "user").map(person => option(person.id, person.name)).join("")}
+        </select></label>
+        <div><button class="btn" type="submit">Проверить</button></div>
+        <p class="form-error" role="alert"></p>
+        <div id="access-result" class="stack" role="status" hidden></div>
+      </form>
+    </section>` : ""}
     <section class="panel"><div class="panel-head"><div><h2>Матрица доступа</h2><p>Поиск даёт доступ к фрагментам, чтение открывает карточку документа.</p></div>${pill("Запрет по умолчанию", "purple")}</div>
     <div class="table-wrap">
       <table class="matrix"><thead><tr><th>Участник и роль</th>
@@ -29,6 +49,7 @@ export async function access(ticket) {
       </tr>`).join("")}
       </tbody></table>
     </div></section>`)) return;
+  const clearCheck = data.sources.length ? wireAccessCheck(active) : () => {};
   $(".matrix").onchange = async event => {
     const changed = event.target;
     const cell = changed.closest(".matrix-cell");
@@ -39,6 +60,7 @@ export async function access(ticket) {
       await api("/admin/access", {method: "PUT", data: {
         principal_id: cell.dataset.person, source_id: cell.dataset.source, search: search.checked, read: read.checked,
       }});
+      clearCheck();
       toast("Права обновлены");
     } catch (error) {
       changed.checked = !changed.checked;
@@ -51,6 +73,48 @@ export async function access(ticket) {
   $$("[data-revoke]").forEach(btn => {
     btn.onclick = () => revokePrincipal(data.principals.find(person => person.id === btn.dataset.revoke));
   });
+}
+
+function wireAccessCheck(people) {
+  const form = $("#access-check");
+  const principal = $("[name=principal_id]", form);
+  const user = $("[name=user_id]", form);
+  const result = $("#access-result", form);
+  const peopleById = new Map(people.map(person => [person.id, person]));
+  let revision = 0;
+  const clear = () => {
+    revision++;
+    result.replaceChildren();
+    result.hidden = true;
+    $(".form-error", form).textContent = "";
+  };
+  form.onchange = () => {
+    const agent = peopleById.get(principal.value)?.role === "agent";
+    $("#access-user", form).hidden = !agent;
+    user.disabled = !agent;
+    clear();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    clear();
+    const submitted = revision;
+    const data = Object.fromEntries(new FormData(form));
+    run(event.submitter, form, async () => {
+      const check = await api("/admin/access/check", {method: "POST", data});
+      if (submitted !== revision) return;
+      result.hidden = false;
+      result.innerHTML = [["search", "Поиск"], ["read", "Чтение"]].map(([action, title]) => {
+        const missing = check.decisions.filter(item => item.action === action && item.decision === "deny");
+        const details = missing.map(item => {
+          const name = peopleById.get(item.principal_id)?.name;
+          return (reasonNames[item.reason] || item.reason) + (name ? " у участника «" + name + "»" : "");
+        });
+        return `<div class="row"><strong>${title}</strong>${pill(check[action] ? "Разрешено" : "Недоступно", check[action] ? "green" : "red")}
+          ${details.length ? `<span class="small muted">${esc(details.join(". "))}.</span>` : ""}</div>`;
+      }).join("");
+    });
+  };
+  return clear;
 }
 
 function revokePrincipal(person) {
@@ -205,7 +269,7 @@ export async function rules(ticket) {
 const operationNames = {
   answer: "Ответ", search: "Поиск", document: "Документ", sources: "Список источников", catalog: "Каталог",
   authentication: "Аутентификация", authorization: "Проверка роли", "source.create": "Подключение источника",
-  "source.sync": "Синхронизация", "grant.update": "Изменение прав", "rule.update": "Изменение правила",
+  "source.sync": "Синхронизация", "grant.update": "Изменение прав", "grant.check": "Проверка прав", "rule.update": "Изменение правила",
   "principal.create": "Выпуск ключа", "principal.revoke": "Отзыв ключа", feedback: "Оценка ответа",
 };
 

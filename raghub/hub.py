@@ -6,13 +6,15 @@ import uuid
 from time import perf_counter
 
 from .config import Settings
-from .connectors import ConnectorError, connector_config, http_link, load_remote
+from .connectors import ConnectorError, connector_config, http_link, list_drive_files, load_remote
 from .db import Database, timestamp
 from .indexing import Index, SOURCE_COUNTS, source_view
 from .models import AnswerResult, Citation, SearchResult
-from .policy import HubError, Session, authenticate, key_hash, manages, new_key, require_role, scope
+from .policy import HubError, Principal, Session, authenticate, key_hash, manages, new_key, require_role, scope
 from .redaction import RedactionError, Redactor, Rule, normalized, presets
-from .retrieval import CompatibleModel, FeatureEmbeddings, ModelError, chunk_text, extractive_answer, rank, terms
+from .retrieval import (
+    SENTENCE_BOUNDARY, CompatibleModel, FeatureEmbeddings, ModelError, extractive_answer, rank, terms,
+)
 from .telemetry import Telemetry
 
 NO_ANSWER = "В доступных источниках нет достаточных данных для ответа."
@@ -154,6 +156,18 @@ class Hub:
             raise HubError(422, str(error)) from None
         return {"status": "ready", "documents": count}
 
+    def drive_files(self, session, token, term):
+        require_role(session, "admin", "owner")
+        try:
+            files = list_drive_files(token, term, self.connector_transport)
+        except ConnectorError as error:
+            raise HubError(422, str(error)) from None
+        with self.db.connect() as connection:
+            redactor = self.redactor(connection)
+            for item in files:
+                item["name"] = redactor.apply(item["name"], "drive.file_name").text.strip() or "Файл Google Drive"
+        return files
+
     def sync(self, session, uid, token="", uploads=None):
         started = perf_counter()
         with self.db.connect(write=True) as connection:
@@ -212,30 +226,37 @@ class Hub:
                 masks.extend(safe.hits)
                 allowed, decisions = scope(connection, session, "search", data.source_ids)
                 vector = None
-                if allowed and terms(safe_question):
+                query_terms = set(terms(safe_question))
+                if allowed and query_terms:
                     try:
                         vector = self.embedder.embed([safe_question])[0]
                         strategy = "bm25+vector+rerank"
                     except ModelError:
                         strategy = "bm25+rerank"
-                output_chunks = {}
+                safe_bodies = {}
                 for score, row in rank(
                     connection, safe_question, allowed, data.top_k, vector, self.embedder.key, self.embedder.semantic,
                 ):
                     uid = row["document_id"]
-                    if uid not in output_chunks:
+                    if uid not in safe_bodies:
                         body = connection.execute("SELECT body FROM documents WHERE id = ?", (uid,)).fetchone()[0]
                         safe_body = redactor.apply(body, "citation.document")
-                        output_chunks[uid] = chunk_text(safe_body.text) if safe_body.hits else None
+                        safe_bodies[uid] = safe_body.text if safe_body.hits else None
                         masks.extend(safe_body.hits)
-                    quote = row["text"]
-                    if (chunks := output_chunks[uid]) is not None:
-                        position = row["position"] - 1
-                        quote = chunks[position] if position < len(chunks) else ""
-                    citation, hits = self.citation(row, quote, len(citations) + 1, score, redactor)
+                    citation, hits = self.citation(row, row["text"], len(citations) + 1, score, redactor)
+                    masks.extend(hits)
+                    safe_text = safe_bodies[uid]
+                    if safe_text is not None and citation.quote not in safe_text:
+                        # A document-wide match may start outside the indexed chunk. Keep only verified excerpts.
+                        excerpts = [part.strip() for part in SENTENCE_BOUNDARY.split(citation.quote)]
+                        verified = ((len(query_terms.intersection(terms(part))), len(part), part)
+                                    for part in excerpts if part and part in safe_text)
+                        coverage, _, excerpt = max(verified, default=(0, 0, ""))
+                        if not coverage:
+                            continue
+                        citation.quote = excerpt
                     if citation.quote.strip():
                         citations.append(citation)
-                    masks.extend(hits)
                 retrieved = citations
             if answer:
                 text, model_name, tokens, citations, hits = self.generate(safe_question, citations, redactor)
@@ -374,6 +395,32 @@ class Hub:
             sources = [source_view(row, redactor) for row in connection.execute(SOURCE_COUNTS)]
             grants = [dict(row) for row in connection.execute("SELECT * FROM grants")]
             return {"principals": principals, "sources": sources, "grants": grants}
+
+    def check_access(self, session, data):
+        require_role(session, "admin", "security")
+        with self.db.connect() as connection:
+            people = {
+                row["id"]: Principal(**dict(row)) for row in connection.execute(
+                    "SELECT id, name, role FROM principals WHERE active = 1 AND id IN (?, ?)",
+                    (data.principal_id, data.user_id),
+                )
+            }
+            actor = people.get(data.principal_id)
+            user = people.get(data.user_id)
+            if actor is None or not connection.execute("SELECT 1 FROM sources WHERE id = ?", (data.source_id,)).fetchone():
+                raise HubError(404, "Участник или источник не найден.")
+            if actor.role == "agent" and (user is None or user.role != "user"):
+                raise HubError(422, "Выберите действующего пользователя для агента.")
+            if actor.role != "agent" and data.user_id is not None:
+                raise HubError(422, "Пользователя можно указать для проверки агента.")
+            evaluated = Session(actor, user)
+            results, decisions = {}, []
+            for action in ("search", "read"):
+                allowed, checked = scope(connection, evaluated, action, [data.source_id])
+                results[action] = bool(allowed)
+                decisions.extend(checked)
+        self.telemetry.record("grant.check", session, decisions=decisions)
+        return {**results, "decisions": decisions}
 
     def create_principal(self, session, data):
         require_role(session, "admin")

@@ -11,6 +11,7 @@ from .config import Settings
 from .models import Citation
 
 WORD = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
+SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+|\n+")
 STOPWORDS = set("""
 а без бы был была были быть в во вам вас вами весь все всего вы где да для до его ее ей есть же
 за и из или им их к как какая какие какой когда которую кто куда ли мне может можно мы на надо
@@ -215,7 +216,7 @@ def extractive_answer(question: str, citations: list[Citation]) -> str:
     query = set(terms(question))
     paragraphs = []
     for citation in citations:
-        sentences = re.split(r"(?<=[.!?])\s+|\n+", citation.quote)
+        sentences = SENTENCE_BOUNDARY.split(citation.quote)
         candidates = [
             (index, line.strip(" #\t")) for index, line in enumerate(sentences)
             if len(line.strip(" #\t")) >= 32

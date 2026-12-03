@@ -13,6 +13,9 @@ services:
       RAGHUB_MODEL_KEY: "${RAGHUB_MODEL_KEY:-}"
       RAGHUB_CHAT_MODEL: "${RAGHUB_CHAT_MODEL:-}"
       RAGHUB_EMBEDDING_MODEL: "${RAGHUB_EMBEDDING_MODEL:-}"
+      RAGHUB_GOOGLE_CLIENT_ID: "${RAGHUB_GOOGLE_CLIENT_ID:-}"
+      RAGHUB_GOOGLE_CLIENT_SECRET: "${RAGHUB_GOOGLE_CLIENT_SECRET:-}"
+      RAGHUB_GOOGLE_REDIRECT_URI: "${RAGHUB_GOOGLE_REDIRECT_URI:-http://localhost:8000/api/v1/admin/google/callback}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS principals (
 CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('google_docs', 'github', 'upload')),
+    kind TEXT NOT NULL CHECK (kind IN ('google_docs', 'google_drive', 'github', 'upload')),
     config TEXT NOT NULL,
     owner_id TEXT NOT NULL REFERENCES principals(id),
     status TEXT NOT NULL DEFAULT 'new',
