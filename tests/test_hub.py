@@ -64,6 +64,39 @@ class DemoTests(unittest.TestCase):
             self.assertTrue(result["citations"][0]["url"].startswith("/#document/"))
         self.assertEqual(self.answer("Базальтовый единорог без кислорода")["status"], "no_answer")
 
+    def test_answer_fills_top_k_with_distinct_documents(self):
+        source = self.create_uploaded_source()
+        documents = {
+            "preview.txt": " ".join(
+                f"Update number {number}. The latest River Lantern Contest winner will be revealed "
+                "during a live ceremony. The winner will appear on the main stage."
+                for number in range(1, 14)
+            ),
+            "recap.txt": "The latest River Lantern Contest winner will feature in a new special. "
+                         "Watch the winner reveal in the official recap.",
+            "schedule.txt": "The latest River Lantern Contest winner will attend the annual reception. "
+                             "The contest organizers have published the schedule.",
+            "finale.txt": "Mira Vale was named the River Lantern Contest winner by the judges.",
+        }
+        upload = self.client.post(f"{BASE}/admin/sources/{source}/upload", headers=ADMIN, files=[
+            ("files", (name, body.encode(), "text/plain")) for name, body in documents.items()
+        ])
+        self.assertEqual(upload.status_code, 200, upload.text)
+
+        query = {"query": "Who is the latest River Lantern Contest winner?", "source_ids": [source], "top_k": 4}
+        search = self.client.post(f"{BASE}/search", headers=GUEST, json=query)
+        self.assertEqual(search.status_code, 200, search.text)
+        search_titles = [item["title"] for item in search.json()["hits"]]
+        self.assertGreater(search_titles.count("preview.txt"), 1)
+        self.assertNotIn("finale.txt", search_titles)
+
+        response = self.client.post(f"{BASE}/answer", headers=GUEST, json=query)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertCountEqual([item["title"] for item in result["citations"]], documents)
+        citation = next(item for item in result["citations"] if item["title"] == "finale.txt")
+        self.assertIn(f"{documents['finale.txt']} [{citation['number']}]", result["answer"])
+
     def test_policy_intersection_audit_and_immediate_change(self):
         question = "Каков порядок эскалации инцидентов P1?"
         permitted = self.answer(question, source="demo-github")

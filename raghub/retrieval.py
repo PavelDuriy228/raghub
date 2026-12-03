@@ -31,7 +31,10 @@ def terms(text: str) -> list[str]:
 
 
 def chunk_text(text: str, size=850, overlap=135) -> list[str]:
-    chunks = []
+    return [text[start:end] for start, end in chunk_spans(text, size, overlap)]
+
+
+def chunk_spans(text: str, size=850, overlap=135):
     start = 0
     while start < len(text):
         end = min(start + size, len(text))
@@ -40,15 +43,15 @@ def chunk_text(text: str, size=850, overlap=135) -> list[str]:
             boundary = max(text.rfind("\n", floor, end), text.rfind(" ", floor, end))
             if boundary > floor:
                 end = boundary + 1
-        if segment := text[start:end].strip():
-            chunks.append(segment)
+        segment = text[start:end]
+        if segment.strip():
+            yield start + len(segment) - len(segment.lstrip()), start + len(segment.rstrip())
         if end == len(text):
             break
         start = end - overlap
         boundary = re.search(r"\s+", text[start:start + overlap // 2])
         if boundary:
             start += boundary.end()
-    return chunks
 
 
 def unit_vector(values: Sequence[float]) -> array:
@@ -149,10 +152,10 @@ def dot(left: array, right: bytes) -> float:
     return sum(a * b for a, b in zip(left, vector))
 
 
-def rank(connection, question, allowed, top_k, vector: array | None, embedding_key, semantic=False):
+def rank(connection, question, allowed, vector: array | None, embedding_key, semantic=False, *, per_document=False):
     query = list(dict.fromkeys(terms(question)))[:28]
     if not allowed or not query:
-        return []
+        return
     source_slots = ",".join("?" for _ in allowed)
     # Quoting individual terms prevents the question from becoming FTS syntax.
     fts = " OR ".join('"' + word + '"' for word in query)
@@ -199,16 +202,14 @@ def rank(connection, question, allowed, top_k, vector: array | None, embedding_k
         if score >= 0.24:
             ranked.append((min(score, 0.99), row))
     ranked.sort(key=lambda result: (-result[0], result[1]["id"]))
-    selected, duplicates = [], set()
+    seen_texts = set()
     for score, row in ranked:
         # Deduplicate after applying access policy so copies in different scopes stay independent.
-        signature = row["text"]
-        if signature not in duplicates:
-            selected.append((round(score, 3), row))
-            duplicates.add(signature)
-        if len(selected) == top_k:
-            break
-    return selected
+        signature = (row["document_id"], row["text"]) if per_document else row["text"]
+        if signature in seen_texts:
+            continue
+        seen_texts.add(signature)
+        yield round(score, 3), row
 
 
 def extractive_answer(question: str, citations: list[Citation]) -> str:

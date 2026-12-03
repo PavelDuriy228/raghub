@@ -1,0 +1,4 @@
+Google Research CONFLICTS dataset
+https://github.com/google-research-datasets/rag_conflicts
+
+Converted the first five cases labeled Conflict due to outdated information into separate short-text documents and a test manifest.

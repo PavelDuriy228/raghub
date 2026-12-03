@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -6,6 +7,7 @@ Role = Literal["admin", "owner", "security", "agent", "user"]
 SourceKind = Literal["google_docs", "github", "upload"]
 Scope = Literal["index", "response", "both"]
 Action = Literal["label", "last4", "remove", "hash"]
+MAX_TOP_K = 12
 
 
 class Input(BaseModel):
@@ -14,8 +16,12 @@ class Input(BaseModel):
 
 class Query(Input):
     query: str = Field(min_length=2, max_length=1600, description="Вопрос или поисковый запрос")
-    top_k: int = Field(default=5, ge=1, le=12)
+    top_k: int = Field(default=5, ge=1, le=MAX_TOP_K)
     source_ids: list[str] | None = Field(default=None, max_length=32)
+
+
+class AnswerQuery(Query):
+    as_of: date | None = Field(default=None, description="Дата отсчёта для относительных вопросов")
 
 
 class Citation(BaseModel):
