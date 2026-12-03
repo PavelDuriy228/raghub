@@ -245,6 +245,10 @@ def _plan_part(text: str, as_of: date | None) -> QuestionPlan:
             )
             return QuestionPlan(parts)
 
+    # Product adjectives such as "top end" are not event predicates.
+    opening = re.search(r"^when (?:does|will) (?:booking|reservations?) open\b", normalized)
+    if opening:
+        return QuestionPlan((Question(text, "event_date", "reservations", year, as_of=as_of, metric="start"),))
     event = re.search(
         r"^when (?:did|does|will) (?P<subject>.+?) (?P<verb>begin|start|end|finish)\b",
         normalized,

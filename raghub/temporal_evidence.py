@@ -135,6 +135,18 @@ def _date_fact(part: Question, citation: Citation, found: DateMatch, excerpt: st
     if part.year is not None and found.value.year != part.year:
         return None
     display = _format_date(part, found.value)
+    clock = re.search(r"\b\d{2}:\d{2}\s*(?:UTC|GMT|[A-Z]{2,4})\b", excerpt)
+    if clock:
+        display += f", {clock[0]}"
+    if part.subject == "reservations":
+        # Keep the capacity/region scope from the same chat paragraph as the
+        # opening time, rather than returning an unqualified calendar date.
+        offset = citation.quote.find(excerpt.strip())
+        if offset >= 0:
+            start = citation.quote.rfind("\n", 0, offset) + 1
+            end = citation.quote.find("\n", offset + len(excerpt.strip()))
+            excerpt = citation.quote[start:end if end >= 0 else len(citation.quote)].strip()
+            display += f" — {excerpt}"
     if qualifier:
         display += f" ({qualifier.casefold()})"
     return Fact(found.value.isoformat(), excerpt.strip(), citation, period=found.value.year, display=display)
@@ -143,7 +155,8 @@ def _date_fact(part: Question, citation: Citation, found: DateMatch, excerpt: st
 def _event_dates(part: Question, citation: Citation) -> list[Fact]:
     if not part.subject:
         return []
-    subject = _subject(part.subject)
+    subject = (re.compile(r"\b(?:booking|reservations?)\b", re.I)
+               if part.subject == "reservations" else _subject(part.subject))
     text = citation.quote
     lines = _lines(text)
     facts = []

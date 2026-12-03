@@ -16,7 +16,7 @@ from .numeric_evidence import extract_numeric
 from .policy import HubError, Session, authenticate, key_hash, manages, new_key, require_role, scope
 from .question import plan_question
 from .redaction import RedactionError, Redactor, Rule, normalized, presets
-from .retrieval import CompatibleModel, FeatureEmbeddings, ModelError, chunk_spans, extractive_answer, rank, terms
+from .retrieval import CompatibleModel, FeatureEmbeddings, ModelError, chunk_spans, extractive_answer, rank, requested_fields, terms
 from .telemetry import Telemetry
 from .temporal_evidence import extract_temporal, winner_scope_evidence
 
@@ -207,6 +207,7 @@ class Hub:
         started = perf_counter()
         operation = "answer" if answer else "search"
         safe_question, decisions, masks, citations, retrieved = None, [], [], [], []
+        evidence_log = []
         model_name, tokens, status = None, None, "error"
         strategy, text = "bm25", NO_ANSWER
         try:
@@ -217,23 +218,16 @@ class Hub:
                 masks.extend(safe.hits)
                 allowed, decisions = scope(connection, session, "search", data.source_ids)
                 plan = plan_question(safe_question, getattr(data, "as_of", None)) if answer else None
-                structured = plan is not None and (plan.clarification or any(p.kind != "generic" for p in plan.parts))
-                if structured:
+                if plan is not None:
                     text, citations, strategy, model_name, tokens = self.answer_from_evidence(
-                        connection, plan, safe_question, allowed, data.top_k, redactor, masks, retrieved,
+                        connection, plan, safe_question, allowed, data.top_k, redactor, masks, retrieved, evidence_log,
                     )
                 else:
                     ranked, strategy = self.ranked_chunks(connection, safe_question, allowed)
-                    if not answer:
-                        ranked = islice(ranked, data.top_k)
-                    candidates = self.citation_candidates(connection, ranked, redactor, masks, {}, distinct=answer)
+                    ranked = islice(ranked, data.top_k)
+                    candidates = self.citation_candidates(connection, ranked, redactor, masks, {}, distinct=False)
                     citations = list(islice(candidates, data.top_k))
                     retrieved = citations
-            if answer and not structured:
-                text, model_name, tokens, citations, hits = self.generate(
-                    safe_question, citations, redactor, as_of=getattr(data, "as_of", None),
-                )
-                masks.extend(hits)
             if answer:
                 status = "answered" if citations else "no_answer"
             else:
@@ -244,6 +238,8 @@ class Hub:
                 matches=[{
                     "source_id": item.source_id, "document_id": item.document_id, "chunk_id": item.chunk_id,
                     "score": item.score, "strategy": strategy,
+                    "parts": [{"question": entry["part"], "supported": item.chunk_id in entry["used"]}
+                              for entry in evidence_log if item.chunk_id in entry["examined"]],
                 } for item in retrieved], hits=masks, model=model_name, tokens=tokens, ts=ts,
                 citation_count=len(citations) if answer else 0, score=citations[0].score if citations else None,
             )
@@ -295,18 +291,38 @@ class Hub:
                 number += 1
                 yield citation
 
-    def answer_from_evidence(self, connection, plan, question, allowed, top_k, redactor, masks, retrieved):
+    def answer_from_evidence(self, connection, plan, question, allowed, top_k, redactor, masks, retrieved, evidence_log):
         cache, citations, paragraphs, missing = {}, [], [], []
         strategy = "bm25"
         model_name, tokens = "extractive", None
         russian = bool(re.search(r"[А-Яа-яЁё]", question))
         for part in plan.parts:
             generic = part.kind == "generic"
-            ranked, strategy = self.ranked_chunks(connection, part.text, allowed, per_document=not generic)
+            query = part.text
+            if (generic and len(plan.parts) > 1 and len(terms(part.text)) < 12
+                    and not re.search(r"\bSLO\w*\b|dashboard|метрик", part.text, re.I)):
+                query = f"{part.text} {question}"
+            ranked, strategy = self.ranked_chunks(connection, query, allowed, per_document=not generic)
             candidates = self.citation_candidates(connection, ranked, redactor, masks, cache,
-                                                  distinct=generic, contextual=not generic)
-            examined = list(islice(candidates, top_k if generic else MAX_TOP_K))
+                                                  distinct=False, contextual=True)
+            examined = list(islice(candidates, MAX_TOP_K))
+            if generic:
+                fields = requested_fields(part.text)
+                examined.sort(key=lambda c: (-sum(bool(f.search(c.quote)) for f in fields), -c.score))
+                # Reserve document diversity, then spend remaining slots on
+                # additional chunks. Different facts may live in the same file.
+                first, extra, seen = [], [], set()
+                for candidate in examined:
+                    (extra if candidate.document_id in seen else first).append(candidate)
+                    seen.add(candidate.document_id)
+                examined = first[:top_k] + extra[:max(0, top_k - len(first))]
+                examined.sort(key=lambda c: -c.score)
+                if re.search(r"procedure|step.by.step|порядок|процедур|what caused|policy exception|\bSLO\w*\b", part.text, re.I):
+                    examined = [c.model_copy(update={"quote": cache[c.document_id][0]})
+                                if len(cache[c.document_id][0]) <= 16000 else c for c in first[:top_k]]
             retrieved.extend(examined)
+            part_record = {"part": part.text, "examined": [c.chunk_id for c in examined], "used": []}
+            evidence_log.append(part_record)
             verified, conflict = [], False
             if not generic:
                 winner_scope = winner_scope_evidence(part, examined) if part.kind == "winner" else None
@@ -335,6 +351,7 @@ class Hub:
                 if not used:
                     missing.append(part.text)
                     continue
+                part_record["used"] = [c.chunk_id for c in used]
                 numbers = {}
                 for citation in used:
                     numbers[citation.number] = len(citations) + 1
@@ -355,6 +372,7 @@ class Hub:
                 continue
             if len(plan.parts) > 1:
                 paragraphs.append(part.text)
+            part_record["used"] = [fact.citation.chunk_id for fact in verified]
             if conflict:
                 paragraphs.append("Источники расходятся." if russian else "The sources disagree.")
             if part.kind == "officeholder" or (part.kind == "winner" and part.season is None):
@@ -408,8 +426,8 @@ class Hub:
     def generate(self, question, citations, redactor, *, as_of=None, allow_extractive=True):
         chosen = []
         for citation in citations:
-            if citation.score < max(0.25, citations[0].score * 0.67):
-                break
+            if citation.score < max(0.25, citations[0].score * 0.55):
+                continue
             chosen.append(citation)
         if not chosen:
             return NO_ANSWER, "extractive", None, [], []
@@ -429,7 +447,9 @@ class Hub:
         if not allow_extractive:
             return NO_ANSWER, "extractive", None, [], []
         safe = redactor.apply(extractive_answer(question, chosen), "answer.text")
-        return safe.text, "extractive", None, chosen, safe.hits
+        references = {int(number) for number in re.findall(r"\[([1-9]\d{0,2})\]", safe.text)}
+        used = [item for item in chosen if item.number in references]
+        return safe.text or NO_ANSWER, "extractive", None, used, safe.hits
 
     def catalog(self, session):
         with self.db.connect() as connection:
