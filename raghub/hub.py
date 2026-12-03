@@ -3,19 +3,22 @@ import logging
 import re
 import secrets
 import uuid
+from itertools import islice
 from time import perf_counter
 
 from .config import Settings
 from .connectors import ConnectorError, connector_config, http_link, list_drive_files, load_remote
 from .db import Database, timestamp
+from .evidence import policy_dates, resolve_facts
 from .indexing import Index, SOURCE_COUNTS, source_view
-from .models import AnswerResult, Citation, SearchResult
+from .models import MAX_TOP_K, AnswerResult, Citation, SearchResult
+from .numeric_evidence import extract_numeric
 from .policy import HubError, Principal, Session, authenticate, key_hash, manages, new_key, require_role, scope
+from .question import plan_question
 from .redaction import RedactionError, Redactor, Rule, normalized, presets
-from .retrieval import (
-    SENTENCE_BOUNDARY, CompatibleModel, FeatureEmbeddings, ModelError, extractive_answer, rank, terms,
-)
+from .retrieval import SENTENCE_BOUNDARY, CompatibleModel, FeatureEmbeddings, ModelError, chunk_spans, extractive_answer, rank, requested_fields, terms
 from .telemetry import Telemetry
+from .temporal_evidence import extract_temporal, winner_scope_evidence
 
 NO_ANSWER = "В доступных источниках нет достаточных данных для ответа."
 
@@ -216,6 +219,7 @@ class Hub:
         started = perf_counter()
         operation = "answer" if answer else "search"
         safe_question, decisions, masks, citations, retrieved = None, [], [], [], []
+        evidence_log = []
         model_name, tokens, status = None, None, "error"
         strategy, text = "bm25", NO_ANSWER
         try:
@@ -225,42 +229,18 @@ class Hub:
                 safe_question = safe.text
                 masks.extend(safe.hits)
                 allowed, decisions = scope(connection, session, "search", data.source_ids)
-                vector = None
-                query_terms = set(terms(safe_question))
-                if allowed and query_terms:
-                    try:
-                        vector = self.embedder.embed([safe_question])[0]
-                        strategy = "bm25+vector+rerank"
-                    except ModelError:
-                        strategy = "bm25+rerank"
-                safe_bodies = {}
-                for score, row in rank(
-                    connection, safe_question, allowed, data.top_k, vector, self.embedder.key, self.embedder.semantic,
-                ):
-                    uid = row["document_id"]
-                    if uid not in safe_bodies:
-                        body = connection.execute("SELECT body FROM documents WHERE id = ?", (uid,)).fetchone()[0]
-                        safe_body = redactor.apply(body, "citation.document")
-                        safe_bodies[uid] = safe_body.text if safe_body.hits else None
-                        masks.extend(safe_body.hits)
-                    citation, hits = self.citation(row, row["text"], len(citations) + 1, score, redactor)
-                    masks.extend(hits)
-                    safe_text = safe_bodies[uid]
-                    if safe_text is not None and citation.quote not in safe_text:
-                        # A document-wide match may start outside the indexed chunk. Keep only verified excerpts.
-                        excerpts = [part.strip() for part in SENTENCE_BOUNDARY.split(citation.quote)]
-                        verified = ((len(query_terms.intersection(terms(part))), len(part), part)
-                                    for part in excerpts if part and part in safe_text)
-                        coverage, _, excerpt = max(verified, default=(0, 0, ""))
-                        if not coverage:
-                            continue
-                        citation.quote = excerpt
-                    if citation.quote.strip():
-                        citations.append(citation)
-                retrieved = citations
+                plan = plan_question(safe_question, getattr(data, "as_of", None)) if answer else None
+                if plan is not None:
+                    text, citations, strategy, model_name, tokens = self.answer_from_evidence(
+                        connection, plan, safe_question, allowed, data.top_k, redactor, masks, retrieved, evidence_log,
+                    )
+                else:
+                    ranked, strategy = self.ranked_chunks(connection, safe_question, allowed)
+                    ranked = islice(ranked, data.top_k)
+                    candidates = self.citation_candidates(connection, ranked, redactor, masks, {}, distinct=False)
+                    citations = list(islice(candidates, data.top_k))
+                    retrieved = citations
             if answer:
-                text, model_name, tokens, citations, hits = self.generate(safe_question, citations, redactor)
-                masks.extend(hits)
                 status = "answered" if citations else "no_answer"
             else:
                 status = "ok" if citations or allowed else "no_results"
@@ -270,12 +250,181 @@ class Hub:
                 matches=[{
                     "source_id": item.source_id, "document_id": item.document_id, "chunk_id": item.chunk_id,
                     "score": item.score, "strategy": strategy,
+                    "parts": [{"question": entry["part"], "supported": item.chunk_id in entry["used"]}
+                              for entry in evidence_log if item.chunk_id in entry["examined"]],
                 } for item in retrieved], hits=masks, model=model_name, tokens=tokens, ts=ts,
                 citation_count=len(citations) if answer else 0, score=citations[0].score if citations else None,
             )
         if answer:
             return AnswerResult(request_id=request_id, answer=text, citations=citations, model=model_name, status=status)
         return SearchResult(request_id=request_id, strategy=strategy, hits=citations)
+
+    def ranked_chunks(self, connection, query, allowed, *, per_document=False):
+        vector, strategy = None, "bm25"
+        if allowed and terms(query):
+            try:
+                vector = self.embedder.embed([query])[0]
+                strategy = "bm25+vector+rerank"
+            except ModelError:
+                strategy = "bm25+rerank"
+        return rank(connection, query, allowed, vector, self.embedder.key, self.embedder.semantic,
+                    per_document=per_document), strategy
+
+    def citation_candidates(self, connection, ranked, redactor, masks, cache, *, distinct, contextual=False):
+        seen_documents = set()
+        number = 0
+        for score, row in ranked:
+            uid = row["document_id"]
+            if distinct and uid in seen_documents:
+                continue
+            if uid not in cache:
+                body = connection.execute("SELECT body FROM documents WHERE id = ?", (uid,)).fetchone()[0]
+                safe = redactor.apply(body, "citation.document")
+                spans = list(chunk_spans(safe.text)) if contextual or safe.hits else None
+                cache[uid] = (safe.text, spans, bool(safe.hits))
+                masks.extend(safe.hits)
+            body, spans, masked = cache[uid]
+            if contextual and spans is None:
+                spans = list(chunk_spans(body))
+                cache[uid] = (body, spans, masked)
+            quote = row["text"]
+            if contextual and not masked:
+                position = row["position"] - 1
+                if position >= len(spans):
+                    continue
+                start, end = spans[position]
+                if contextual:
+                    start, end = max(0, start - 350), end + 180
+                quote = body[start:end].strip()
+            citation, hits = self.citation(row, quote, number + 1, score, redactor)
+            masks.extend(hits)
+            if masked and citation.quote not in body:
+                # Redaction can change chunk offsets; retain only excerpts still
+                # present in the document after applying document-wide rules.
+                citation.quote = " ".join(
+                    part.strip() for part in SENTENCE_BOUNDARY.split(citation.quote)
+                    if part.strip() and part.strip() in body
+                )
+            if citation.quote.strip():
+                seen_documents.add(uid)
+                number += 1
+                yield citation
+
+    def answer_from_evidence(self, connection, plan, question, allowed, top_k, redactor, masks, retrieved, evidence_log):
+        cache, citations, paragraphs, missing = {}, [], [], []
+        strategy = "bm25"
+        model_name, tokens = "extractive", None
+        russian = bool(re.search(r"[А-Яа-яЁё]", question))
+        for part in plan.parts:
+            generic = part.kind == "generic"
+            query = part.text
+            if (generic and len(plan.parts) > 1 and len(terms(part.text)) < 12
+                    and not re.search(r"\bSLO\w*\b|dashboard|метрик", part.text, re.I)):
+                query = f"{part.text} {question}"
+            ranked, strategy = self.ranked_chunks(connection, query, allowed, per_document=not generic)
+            candidates = self.citation_candidates(connection, ranked, redactor, masks, cache,
+                                                  distinct=False, contextual=True)
+            examined = list(islice(candidates, MAX_TOP_K))
+            if generic:
+                fields = requested_fields(part.text)
+                examined.sort(key=lambda c: (-sum(bool(f.search(c.quote)) for f in fields), -c.score))
+                # Reserve document diversity, then spend remaining slots on
+                # additional chunks. Different facts may live in the same file.
+                first, extra, seen = [], [], set()
+                for candidate in examined:
+                    (extra if candidate.document_id in seen else first).append(candidate)
+                    seen.add(candidate.document_id)
+                examined = first[:top_k] + extra[:max(0, top_k - len(first))]
+                examined.sort(key=lambda c: -c.score)
+                if re.search(r"procedure|step.by.step|порядок|процедур|what caused|policy exception|\bSLO\w*\b", part.text, re.I):
+                    examined = [c.model_copy(update={"quote": cache[c.document_id][0]})
+                                if len(cache[c.document_id][0]) <= 16000 else c for c in first[:top_k]]
+            retrieved.extend(examined)
+            part_record = {"part": part.text, "examined": [c.chunk_id for c in examined], "used": []}
+            evidence_log.append(part_record)
+            verified, conflict = [], False
+            if not generic:
+                winner_scope = winner_scope_evidence(part, examined) if part.kind == "winner" else None
+                verified, conflict = self.match_evidence(part, examined, cache, winner_scope=winner_scope)
+                if not verified and examined and part.kind == "winner" and part.scope and winner_scope is None:
+                    scope_query = f"{part.subject} {part.scope} broadcast edition"
+                    ranked, _ = self.ranked_chunks(connection, scope_query, allowed, per_document=True)
+                    candidates = self.citation_candidates(
+                        connection, ranked, redactor, masks, cache, distinct=True, contextual=True,
+                    )
+                    scope_candidates = list(islice(candidates, MAX_TOP_K))
+                    retrieved.extend(scope_candidates)
+                    if winner_scope := winner_scope_evidence(part, scope_candidates):
+                        verified, conflict = self.match_evidence(part, examined, cache, winner_scope=winner_scope)
+            allow_extractive = generic or (part.kind == "officeholder" and part.as_of is None and part.year is None)
+            allow_model = part.kind in {"officeholder", "event_date"} and bool(self.settings.chat_model)
+            if not verified and (allow_extractive or allow_model):
+                reply, model, used_tokens, used, hits = self.generate(
+                    part.text, examined[:top_k], redactor, as_of=part.as_of, allow_extractive=allow_extractive,
+                )
+                masks.extend(hits)
+                if model != "extractive":
+                    model_name = model
+                if used_tokens is not None:
+                    tokens = (tokens or 0) + used_tokens
+                if not used:
+                    missing.append(part.text)
+                    continue
+                part_record["used"] = [c.chunk_id for c in used]
+                numbers = {}
+                for citation in used:
+                    numbers[citation.number] = len(citations) + 1
+                    citations.append(citation.model_copy(update={"number": numbers[citation.number]}))
+                if len(plan.parts) > 1:
+                    paragraphs.append(part.text)
+                paragraphs.append(re.sub(
+                    r"\[([1-9]\d{0,2})\]",
+                    lambda match: f"[{numbers.get(int(match[1]), int(match[1]))}]", reply,
+                ))
+                continue
+            if not verified:
+                missing.append(part.text)
+                continue
+            if part.kind == "event_date" and part.year is None and len({fact.period for fact in verified}) > 1:
+                paragraphs.append("Источники описывают разные годы. Уточните год."
+                                  if russian else "The sources describe different years. Which year should I use?")
+                continue
+            if len(plan.parts) > 1:
+                paragraphs.append(part.text)
+            part_record["used"] = [fact.citation.chunk_id for fact in verified]
+            if conflict:
+                paragraphs.append("Источники расходятся." if russian else "The sources disagree.")
+            if part.kind == "officeholder" or (part.kind == "winner" and part.season is None):
+                paragraphs.append("Последний подтверждённый результат в доступных источниках."
+                                  if russian else "Latest documented result in the available sources.")
+            for fact in verified:
+                number = len(citations) + 1
+                citations.append(fact.citation.model_copy(update={"number": number, "quote": fact.excerpt}))
+                paragraph = f"{fact.display or fact.excerpt} [{number}]"
+                if fact.supporting is not None:
+                    citations.append(fact.supporting.model_copy(update={"number": number + 1}))
+                    paragraph += f" [{number + 1}]"
+                paragraphs.append(paragraph)
+
+        if citations and missing:
+            label = "Недостаточно данных по следующим частям вопроса." if russian else "Insufficient evidence for these parts."
+            paragraphs.append("\n".join([label, *missing]))
+        if plan.clarification:
+            paragraphs.append(plan.clarification)
+        text = "\n\n".join(paragraphs) or (NO_ANSWER if russian else "The available sources do not support an answer.")
+        safe = redactor.apply(text, "answer.text")
+        masks.extend(safe.hits)
+        return safe.text, citations, strategy, model_name, tokens
+
+    @staticmethod
+    def match_evidence(part, candidates, cache, *, winner_scope=None):
+        policies = None
+        if part.kind == "retention":
+            policies = {uid: period for uid in {c.document_id for c in candidates}
+                        if (period := policy_dates(cache[uid][0])) is not None}
+        facts = (extract_numeric(part, candidates) if part.kind in {"quantity", "retention"}
+                 else extract_temporal(part, candidates, winner_scope=winner_scope))
+        return resolve_facts(facts, as_of=part.as_of, policies=policies)
 
     @staticmethod
     def citation(row, quote, number, score, redactor):
@@ -293,18 +442,18 @@ class Hub:
             source_name=values["source_name"].text or "Источник",
         ), [hit for value in values.values() for hit in value.hits]
 
-    def generate(self, question, citations, redactor):
+    def generate(self, question, citations, redactor, *, as_of=None, allow_extractive=True):
         chosen = []
         for citation in citations:
-            if len(chosen) == 3 or citation.score < max(0.25, citations[0].score * 0.67):
-                break
-            if citation.document_id not in {item.document_id for item in chosen}:
-                chosen.append(citation.model_copy(update={"number": len(chosen) + 1}))
+            if citation.score < max(0.25, citations[0].score * 0.55):
+                continue
+            chosen.append(citation)
         if not chosen:
             return NO_ANSWER, "extractive", None, [], []
         if self.settings.chat_model:
             try:
-                raw, tokens = self.model.answer(question, chosen)
+                model_question = f"{question}\nReference date: {as_of.isoformat()}" if as_of else question
+                raw, tokens = self.model.answer(model_question, chosen)
                 safe = redactor.apply(normalized(raw), "answer.text")
                 if safe.text.strip() == "NO_ANSWER":
                     return NO_ANSWER, self.settings.chat_model, tokens, [], safe.hits
@@ -314,8 +463,12 @@ class Hub:
                     return safe.text, self.settings.chat_model, tokens, used, safe.hits
             except ModelError:
                 pass
+        if not allow_extractive:
+            return NO_ANSWER, "extractive", None, [], []
         safe = redactor.apply(extractive_answer(question, chosen), "answer.text")
-        return safe.text, "extractive", None, chosen, safe.hits
+        references = {int(number) for number in re.findall(r"\[([1-9]\d{0,2})\]", safe.text)}
+        used = [item for item in chosen if item.number in references]
+        return safe.text or NO_ANSWER, "extractive", None, used, safe.hits
 
     def catalog(self, session):
         with self.db.connect() as connection:

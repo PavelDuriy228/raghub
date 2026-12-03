@@ -15,7 +15,7 @@ from .google_oauth import CONSENT_TTL, GOOGLE_SESSION_COOKIE, MAX_SESSION_TTL, S
 from .hub import Hub
 from .mcp import handle_mcp
 from .models import (
-    AccessCheckInput, AccessCheckResult, AnswerResult, DocumentResult, FeedbackInput, GrantInput, PrincipalInput, Query,
+    AccessCheckInput, AccessCheckResult, AnswerQuery, AnswerResult, DocumentResult, FeedbackInput, GrantInput, PrincipalInput, Query,
     RuleInput, RuleTest, SearchResult, SourceCheckInput, SourceInput, SourceSummary, SyncInput,
 )
 from .policy import HubError, Session, require_role
@@ -139,7 +139,7 @@ def create_app(settings: Settings | None = None, *, model_transport=None, connec
         return hub.retrieval(session, data)
 
     @app.post(PREFIX + "/answer", response_model=AnswerResult, tags=["Знания"], summary="Ответ с цитатами")
-    def answer(data: Query, session: Current):
+    def answer(data: AnswerQuery, session: Current):
         return hub.retrieval(session, data, answer=True)
 
     @app.post(PREFIX + "/answers/{request_id}/feedback", status_code=204, tags=["Знания"], summary="Оценка ответа")

@@ -4,7 +4,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 
 from .db import to_json
-from .models import Input, Query
+from .models import AnswerQuery, Input, Query
 from .policy import HubError
 from .redaction import RedactionError
 
@@ -17,7 +17,7 @@ class DocumentInput(Input):
 
 
 TOOL_INPUTS: dict[str, tuple[str, type[BaseModel]]] = {
-    "answer_knowledge": ("Answer a question using authorized excerpts and numbered citations.", Query),
+    "answer_knowledge": ("Answer a question using authorized excerpts and numbered citations.", AnswerQuery),
     "get_knowledge_document": ("Read an authorized document and its version metadata.", DocumentInput),
     "list_knowledge_sources": ("List sources the current identity can access.", Input),
     "search_knowledge": ("Search authorized knowledge using BM25 and vectors.", Query),

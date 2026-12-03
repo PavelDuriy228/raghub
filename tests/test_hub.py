@@ -64,6 +64,39 @@ class DemoTests(unittest.TestCase):
             self.assertTrue(result["citations"][0]["url"].startswith("/#document/"))
         self.assertEqual(self.answer("Базальтовый единорог без кислорода")["status"], "no_answer")
 
+    def test_answer_fills_top_k_with_distinct_documents(self):
+        source = self.create_uploaded_source()
+        documents = {
+            "preview.txt": " ".join(
+                f"Update number {number}. The latest River Lantern Contest winner will be revealed "
+                "during a live ceremony. The winner will appear on the main stage."
+                for number in range(1, 14)
+            ),
+            "recap.txt": "The latest River Lantern Contest winner will feature in a new special. "
+                         "Watch the winner reveal in the official recap.",
+            "schedule.txt": "The latest River Lantern Contest winner will attend the annual reception. "
+                             "The contest organizers have published the schedule.",
+            "finale.txt": "Mira Vale was named the River Lantern Contest winner by the judges.",
+        }
+        upload = self.client.post(f"{BASE}/admin/sources/{source}/upload", headers=ADMIN, files=[
+            ("files", (name, body.encode(), "text/plain")) for name, body in documents.items()
+        ])
+        self.assertEqual(upload.status_code, 200, upload.text)
+
+        query = {"query": "Who is the latest River Lantern Contest winner?", "source_ids": [source], "top_k": 4}
+        search = self.client.post(f"{BASE}/search", headers=GUEST, json=query)
+        self.assertEqual(search.status_code, 200, search.text)
+        search_titles = [item["title"] for item in search.json()["hits"]]
+        self.assertGreater(search_titles.count("preview.txt"), 1)
+        self.assertNotIn("finale.txt", search_titles)
+
+        response = self.client.post(f"{BASE}/answer", headers=GUEST, json=query)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertCountEqual([item["title"] for item in result["citations"]], documents)
+        citation = next(item for item in result["citations"] if item["title"] == "finale.txt")
+        self.assertIn(f"{documents['finale.txt']} [{citation['number']}]", result["answer"])
+
     def test_policy_intersection_audit_and_immediate_change(self):
         question = "Каков порядок эскалации инцидентов P1?"
         permitted = self.answer(question, source="demo-github")
@@ -222,6 +255,32 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["hits"], [])
         origin = ENGINEER | {"Origin": "https://unrelated.example.invalid"}
         self.assertEqual(self.client.post("/mcp", headers=origin, json={}).status_code, 403)
+
+    def test_dashboard_tracks_answers_feedback_and_denials(self):
+        def dashboard():
+            response = self.client.get(BASE + "/admin/dashboard?days=1", headers=SECURITY)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        before = dashboard()
+        result = self.answer("Срок возврата оплаты", source="demo-docs", headers=GUEST)
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(self.answer("Базальтовый единорог без кислорода")["status"], "no_answer")
+        self.answer("Инциденты P1", source="demo-github", headers=GUEST)
+        path = BASE + "/answers/" + result["request_id"] + "/feedback"
+        for useful in (True, False):
+            self.assertEqual(self.client.post(path, headers=GUEST, json={"useful": useful}).status_code, 204)
+        after = dashboard()
+        for field, delta in (("requests", 3), ("answers", 3), ("cited", 1), ("no_answer", 2), ("denials", 1)):
+            self.assertEqual(after[field] - before[field], delta, field)
+        self.assertEqual(after["feedback"].get("useful", 0), before["feedback"].get("useful", 0))
+        self.assertEqual(after["feedback"].get("not_useful", 0), before["feedback"].get("not_useful", 0) + 1)
+        self.assertEqual(sum(point["requests"] for point in after["series"]), after["requests"])
+        with self.app.state.hub.db.connect() as connection:
+            rows = connection.execute("SELECT duration_ms FROM audit WHERE operation IN ('search', 'answer', 'document', 'sources', 'catalog') AND ts >= ?", (after["series"][0]["date"],)).fetchall()
+        self.assertEqual(after["avg_ms"], round(sum(row[0] for row in rows) / len(rows)))
+        self.assertEqual(after["documents"], before["documents"])
+        self.assertEqual(after["chunks"], before["chunks"])
 
     def test_feedback_and_key_revocation(self):
         result = self.answer("Срок возврата оплаты", source="demo-docs", headers=GUEST)
