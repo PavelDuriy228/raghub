@@ -101,7 +101,8 @@ class CompatibleModel:
         if self.settings.model_key:
             headers["Authorization"] = f"Bearer {self.settings.model_key}"
         try:
-            with httpx.Client(timeout=25, trust_env=False, transport=self.transport) as client:
+            with httpx.Client(timeout=httpx.Timeout(self.settings.model_timeout, connect=5),
+                              trust_env=False, transport=self.transport) as client:
                 result = client.post(self.settings.model_url + endpoint, json=payload, headers=headers)
                 result.raise_for_status()
                 return result.json()
@@ -126,6 +127,8 @@ class CompatibleModel:
         excerpts = "\n\n".join(f"[{item.number}] {item.title}\n{item.quote}" for item in citations)
         response = self.post("/chat/completions", {
             "model": self.settings.chat_model,
+            "temperature": 0,
+            **({"reasoning_effort": self.settings.reasoning_effort} if self.settings.reasoning_effort else {}),
             "max_tokens": 550,
             "messages": [
                 {"role": "system", "content": (
@@ -143,6 +146,8 @@ class CompatibleModel:
         })
         try:
             text = response["choices"][0]["message"]["content"].strip()
+            if not text or response["choices"][0].get("finish_reason") == "length":
+                raise ModelError("Модель вернула пустой или незавершённый ответ.")
             tokens = (response.get("usage") or {}).get("total_tokens")
             return text[:7000], tokens if type(tokens) is int and tokens >= 0 else None
         except (TypeError, KeyError, AttributeError, IndexError):

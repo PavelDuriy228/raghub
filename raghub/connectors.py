@@ -17,7 +17,6 @@ from .models import SourceInput
 from .redaction import normalized
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
-MAX_TEXT_CHARS = 250_000
 UPLOAD_SUFFIXES = {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}
 REPO_SUFFIXES = {
     ".md", ".txt", ".html", ".htm", ".rst", ".adoc", ".py", ".ts", ".js", ".go",
@@ -177,8 +176,6 @@ def parse_file(filename: str, data: bytes, *, repository=False) -> str:
     text = clean_text(text)
     if not text:
         raise ConnectorError("В документе нет текстового слоя.")
-    if len(text) > MAX_TEXT_CHARS:
-        raise ConnectorError("Документ превышает лимит в 250 000 символов.")
     return text
 
 
@@ -447,6 +444,4 @@ def load_remote(kind: str, config: dict, token: str, transport=None) -> list[Raw
             documents = CONNECTORS[kind].load(client, config, token)
     except (TypeError, KeyError, ValueError, binascii.Error):
         raise ConnectorError("Источник вернул неожиданный формат данных.") from None
-    if any(len(doc.text) > MAX_TEXT_CHARS for doc in documents):
-        raise ConnectorError("Документ источника превышает лимит в 250 000 символов.")
     return [doc for doc in documents if doc.text]

@@ -12,7 +12,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from raghub.api import create_app
 from raghub.config import Settings
-from raghub.connectors import parse_file
+from raghub.connectors import load_remote, parse_file
 from raghub.demo import PEOPLE
 from raghub.models import RuleInput
 from raghub.redaction import RedactionError, Redactor, Rule, presets
@@ -377,6 +377,19 @@ class PrivateModeTests(unittest.TestCase):
 
 
 class ParsingAndMaskingTests(unittest.TestCase):
+    def test_large_documents_keep_all_text(self):
+        text = "Большой документ. " * 20_000 + "Последняя строка документа."
+        self.assertGreater(len(text), 250_000)
+        for filename in ("large.txt", "large.md", "large.html"):
+            with self.subTest(filename=filename):
+                self.assertEqual(parse_file(filename, text.encode()), text)
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "title": "Большой документ",
+            "body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": text}}]}}]},
+        }))
+        documents = load_remote("google_docs", {"document_ids": ["large-document"]}, "test-token", transport)
+        self.assertEqual(documents[0].text, text)
+
     def test_pdf_docx_html_keep_text_and_structure(self):
         pdf = PdfWriter()
         page = pdf.add_blank_page(450, 450)

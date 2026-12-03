@@ -17,6 +17,8 @@ class Settings:
     model_key: str = ""
     chat_model: str = ""
     embedding_model: str = ""
+    model_timeout: float = 180
+    reasoning_effort: str = ""
     google_client_id: str = ""
     google_client_secret: str = field(default="", repr=False)
     google_redirect_uri: str = DEFAULT_GOOGLE_REDIRECT
@@ -31,6 +33,8 @@ class Settings:
             model_key=os.getenv("RAGHUB_MODEL_KEY", ""),
             chat_model=os.getenv("RAGHUB_CHAT_MODEL", ""),
             embedding_model=os.getenv("RAGHUB_EMBEDDING_MODEL", ""),
+            model_timeout=float(os.getenv("RAGHUB_MODEL_TIMEOUT", "180")),
+            reasoning_effort=os.getenv("RAGHUB_REASONING_EFFORT", ""),
             google_client_id=os.getenv("RAGHUB_GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=os.getenv("RAGHUB_GOOGLE_CLIENT_SECRET", "").strip(),
             google_redirect_uri=os.getenv("RAGHUB_GOOGLE_REDIRECT_URI", DEFAULT_GOOGLE_REDIRECT).strip(),
@@ -41,6 +45,10 @@ class Settings:
         return bool(self.google_client_id and self.google_client_secret)
 
     def validate(self):
+        if not 0 < self.model_timeout <= 600:
+            raise RuntimeError("RAGHUB_MODEL_TIMEOUT must be between 0 and 600 seconds.")
+        if self.reasoning_effort not in {"", "none", "low", "medium", "high"}:
+            raise RuntimeError("Invalid RAGHUB_REASONING_EFFORT.")
         if not self.demo and len(self.admin_key) < 32:
             raise RuntimeError("Set RAGHUB_ADMIN_KEY to a random key of at least 32 characters.")
         if (self.chat_model or self.embedding_model) and not self.model_url:
