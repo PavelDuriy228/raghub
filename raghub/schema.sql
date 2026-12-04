@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS principals (
 CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('google_docs', 'google_drive', 'github', 'upload')),
+    kind TEXT NOT NULL CHECK (kind IN ('notion', 'yandex_disk', 'github', 'gitlab', 'jira', 'confluence', 'internal_api', 'upload')),
     config TEXT NOT NULL,
     owner_id TEXT NOT NULL REFERENCES principals(id),
     status TEXT NOT NULL DEFAULT 'new',
@@ -26,6 +26,22 @@ CREATE TABLE IF NOT EXISTS grants (
     can_search INTEGER NOT NULL,
     can_read INTEGER NOT NULL,
     PRIMARY KEY (principal_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS source_schedules (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    interval_minutes INTEGER NOT NULL,
+    token_env TEXT NOT NULL DEFAULT '',
+    next_run TEXT NOT NULL,
+    refresh_interval_minutes INTEGER NOT NULL DEFAULT 0,
+    next_refresh TEXT
+);
+CREATE TABLE IF NOT EXISTS source_freshness (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    indexed_digest TEXT,
+    changed_at TEXT,
+    last_checked TEXT,
+    check_error TEXT
 );
 CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
@@ -45,6 +61,14 @@ CREATE TABLE IF NOT EXISTS document_versions (
     version INTEGER,
     indexed_at TEXT NOT NULL,
     chunk_count INTEGER NOT NULL,
+    PRIMARY KEY (document_id, version)
+);
+CREATE TABLE IF NOT EXISTS document_snapshots (
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    url TEXT,
     PRIMARY KEY (document_id, version)
 );
 CREATE TABLE IF NOT EXISTS chunks (
@@ -96,6 +120,9 @@ CREATE TABLE IF NOT EXISTS audit (
     matches TEXT NOT NULL DEFAULT '[]',
     hits TEXT NOT NULL DEFAULT '[]',
     feedback TEXT,
-    comment TEXT
+    comment TEXT,
+    client_id TEXT,
+    strategy TEXT,
+    rerank TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_time ON audit(ts DESC);

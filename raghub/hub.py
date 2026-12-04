@@ -7,15 +7,15 @@ from itertools import islice
 from time import perf_counter
 
 from .config import Settings
-from .connectors import ConnectorError, connector_config, http_link, list_drive_files, load_remote
+from .connectors import ConnectorError, connector_config, http_link, list_disk_files, load_remote
 from .db import Database, timestamp
 from .evidence import policy_dates, resolve_facts
-from .indexing import Index, SOURCE_COUNTS, source_view
+from .indexing import Index, SOURCE_CHANGED, SOURCE_COUNTS, entities as extract_entities, source_view
 from .models import MAX_TOP_K, AnswerResult, Citation, SearchResult
 from .numeric_evidence import extract_numeric
 from .policy import HubError, Principal, Session, authenticate, key_hash, manages, new_key, require_role, scope
 from .question import plan_question
-from .redaction import RedactionError, Redactor, Rule, normalized, presets
+from .redaction import RedactionError, Redactor, Rule, normalized, presets, rule_warnings
 from .retrieval import SENTENCE_BOUNDARY, CompatibleModel, FeatureEmbeddings, ModelError, chunk_spans, extractive_answer, rank, requested_fields, terms
 from .telemetry import Telemetry
 from .temporal_evidence import extract_temporal, winner_scope_evidence
@@ -33,7 +33,7 @@ class Hub:
         self.connector_transport = connector_transport
         self.key = b""
 
-    def initialize(self):
+    def initialize(self, *, seed_demo=True):
         self.settings.validate()
         # Some PDF parsers log the input objects of corrupted files.
         logging.getLogger("pypdf").setLevel(logging.CRITICAL + 1)
@@ -50,16 +50,23 @@ class Hub:
                     (rule_id, definition.model_dump_json()) for rule_id, definition in presets()
                 ])
                 connection.execute("INSERT INTO meta VALUES ('presets', '1')")
-            connection.execute(
-                "UPDATE sources SET status = 'error', detail = 'Синхронизация прервалась.' WHERE status = 'syncing'"
-            )
             if not self.settings.demo:
                 connection.execute(
                     """INSERT INTO principals(id, name, role, key_hash) VALUES ('admin', 'Администратор', 'admin', ?)
                        ON CONFLICT(id) DO UPDATE SET key_hash = excluded.key_hash""",
                     (key_hash(self.settings.admin_key),),
                 )
-        if self.settings.demo:
+        with self.db.connect() as connection:
+            syncing = [row["id"] for row in connection.execute("SELECT id FROM sources WHERE status='syncing'")]
+        for uid in syncing:
+            with self.db.source_lock(uid) as acquired:
+                if acquired:
+                    with self.db.connect(write=True) as connection:
+                        connection.execute(
+                            """UPDATE sources SET status='error', detail='Синхронизация прервалась.'
+                               WHERE id=? AND status='syncing'""", (uid,),
+                        )
+        if self.settings.demo and seed_demo:
             from .demo import seed
 
             seed(self)
@@ -109,12 +116,12 @@ class Hub:
     def create_source(self, session, data):
         require_role(session, "admin", "owner")
         try:
-            config = connector_config(data)
+            config = connector_config(data, self.settings.connector_origins)
         except ConnectorError as error:
             raise HubError(422, str(error)) from None
         uid = uuid.uuid4().hex
         with self.db.connect(write=True) as connection:
-            name = self.redactor(connection).apply(data.name, "source.name", stage="index").text or "Источник"
+            name = self.redactor(connection).apply(data.name, "source.name").text or "Источник"
             connection.execute(
                 "INSERT INTO sources(id, name, kind, config, owner_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (uid, name, data.kind, json.dumps(config), session.actor.id, timestamp()),
@@ -134,8 +141,9 @@ class Hub:
         if config.get("fixture"):
             from .demo import fixture_documents
 
-            return fixture_documents(row["kind"], config)
-        return load_remote(row["kind"], config, token, self.connector_transport)
+            return fixture_documents(row["kind"], config, use_http=self.settings.demo_http)
+        return load_remote(row["kind"], config, token, self.connector_transport,
+                           allowed_origins=self.settings.connector_origins)
 
     def check_source(self, session, uid, token):
         with self.db.connect() as connection:
@@ -146,42 +154,55 @@ class Hub:
             count = len(self.load_source(row, token))
         except ConnectorError as error:
             raise HubError(422, str(error)) from None
-        return {"status": "ready", "documents": count}
+        return {"status": "ready" if count else "empty", "documents": count}
 
     def check_config(self, session, data):
         require_role(session, "admin", "owner")
         if data.kind == "upload":
             return {"status": "ready", "documents": None}
         try:
-            config = connector_config(data)
-            count = len(load_remote(data.kind, config, data.token, self.connector_transport))
+            config = connector_config(data, self.settings.connector_origins)
+            count = len(load_remote(data.kind, config, data.token, self.connector_transport,
+                                    allowed_origins=self.settings.connector_origins))
         except ConnectorError as error:
             raise HubError(422, str(error)) from None
-        return {"status": "ready", "documents": count}
+        return {"status": "ready" if count else "empty", "documents": count}
 
-    def drive_files(self, session, token, term):
+    def disk_files(self, session, token, term, offset=0):
         require_role(session, "admin", "owner")
         try:
-            files = list_drive_files(token, term, self.connector_transport)
+            files = list_disk_files(token, term, self.connector_transport, offset)
         except ConnectorError as error:
             raise HubError(422, str(error)) from None
         with self.db.connect() as connection:
             redactor = self.redactor(connection)
-            for item in files:
-                item["name"] = redactor.apply(item["name"], "drive.file_name").text.strip() or "Файл Google Drive"
+            for item in files["items"]:
+                item["name"] = redactor.apply(item["name"], "drive.file_name").text.strip() or "Файл Яндекс Диска"
         return files
 
-    def sync(self, session, uid, token="", uploads=None):
+    def sync(self, session, uid, token="", uploads=None, *, scheduled_for=None):
+        with self.db.connect() as connection:
+            self.source_for_management(connection, session, uid)
+        with self.db.source_lock(uid) as acquired:
+            if not acquired:
+                raise HubError(409, "Уже выполняется проверка или синхронизация источника.")
+            return self._sync(session, uid, token, uploads, scheduled_for)
+
+    def _sync(self, session, uid, token, uploads, scheduled_for):
         started = perf_counter()
         with self.db.connect(write=True) as connection:
             row = self.source_for_management(connection, session, uid)
+            if scheduled_for and not connection.execute(
+                """SELECT 1 FROM source_schedules t JOIN principals p ON p.id=t.principal_id
+                   WHERE t.source_id=? AND t.principal_id=? AND t.next_refresh=? AND p.active=1""",
+                (uid, session.actor.id, scheduled_for),
+            ).fetchone():
+                raise HubError(409, "Расписание обновления изменилось.")
             fixture = json.loads(row["config"]).get("fixture")
             if row["kind"] == "upload" and uploads is None and not fixture:
                 raise HubError(422, "Загрузите файлы, чтобы обновить источник.")
             if uploads is not None and row["kind"] != "upload":
                 raise HubError(422, "Загрузка файлов доступна только для файлового источника.")
-            if row["status"] == "syncing":
-                raise HubError(409, "Синхронизация уже выполняется.")
             connection.execute(
                 "UPDATE sources SET status = 'syncing', detail = NULL, updated_at = ? WHERE id = ?",
                 (timestamp(), uid),
@@ -190,9 +211,10 @@ class Hub:
         hits = []
         try:
             documents = self.load_source(row, token) if uploads is None else uploads
-            result, hits = Index(self.db, self.key, self.embedder).write(
-                uid, documents, replace=(row["kind"] != "upload"),
-            )
+            index = Index(self.db, self.key, self.embedder)
+            remote = row["kind"] != "upload"
+            digest = index.fingerprint(documents, repository=row["kind"] in {"github", "gitlab"}) if remote else None
+            result, hits = index.write(uid, documents, replace=remote, source_digest=digest)
             outcome = "ok"
             return result
         except (ConnectorError, ModelError, RedactionError, HubError) as error:
@@ -240,6 +262,17 @@ class Hub:
                     candidates = self.citation_candidates(connection, ranked, redactor, masks, {}, distinct=False)
                     citations = list(islice(candidates, data.top_k))
                     retrieved = citations
+                warning_ids = allowed if data.source_ids is not None else sorted({item.source_id for item in retrieved})
+                warning_slots = ",".join("?" for _ in warning_ids)
+                warnings = [
+                    {"source_id": row["source_id"], "message": SOURCE_CHANGED,
+                     "source_name": redactor.apply(row["name"], "warning.source").text}
+                    for row in connection.execute(
+                        f"""SELECT f.source_id, s.name FROM source_freshness f JOIN sources s ON s.id=f.source_id
+                            WHERE f.changed_at IS NOT NULL AND f.source_id IN ({warning_slots})
+                            ORDER BY f.source_id""", warning_ids,
+                    )
+                ] if warning_ids else []
             if answer:
                 status = "answered" if citations else "no_answer"
             else:
@@ -247,17 +280,21 @@ class Hub:
         finally:
             request_id = self.telemetry.record(
                 operation, session, started=started, query=safe_question, outcome=status, decisions=decisions,
+                strategy=strategy, rerank="weighted_coverage_proximity_vector",
                 matches=[{
                     "source_id": item.source_id, "document_id": item.document_id, "chunk_id": item.chunk_id,
                     "score": item.score, "strategy": strategy,
+                    "citations": [c.number for c in citations if answer and c.chunk_id == item.chunk_id],
                     "parts": [{"question": entry["part"], "supported": item.chunk_id in entry["used"]}
                               for entry in evidence_log if item.chunk_id in entry["examined"]],
-                } for item in retrieved], hits=masks, model=model_name, tokens=tokens, ts=ts,
+                    "rerank": {"method": "weighted_coverage_proximity_vector", "rank": index, "score": item.score},
+                } for index, item in enumerate(retrieved, 1)], hits=masks, model=model_name, tokens=tokens, ts=ts,
                 citation_count=len(citations) if answer else 0, score=citations[0].score if citations else None,
             )
         if answer:
-            return AnswerResult(request_id=request_id, answer=text, citations=citations, model=model_name, status=status)
-        return SearchResult(request_id=request_id, strategy=strategy, hits=citations)
+            return AnswerResult(request_id=request_id, answer=text, citations=citations, model=model_name, status=status,
+                                warnings=warnings)
+        return SearchResult(request_id=request_id, strategy=strategy, hits=citations, warnings=warnings)
 
     def ranked_chunks(self, connection, query, allowed, *, per_document=False):
         vector, strategy = None, "bm25"
@@ -361,6 +398,7 @@ class Hub:
             if not verified and (allow_extractive or allow_model):
                 reply, model, used_tokens, used, hits = self.generate(
                     part.text, examined[:top_k], redactor, as_of=part.as_of, allow_extractive=allow_extractive,
+                    context_question=question if len(plan.parts) > 1 else None,
                 )
                 masks.extend(hits)
                 if model != "extractive":
@@ -442,7 +480,7 @@ class Hub:
             source_name=values["source_name"].text or "Источник",
         ), [hit for value in values.values() for hit in value.hits]
 
-    def generate(self, question, citations, redactor, *, as_of=None, allow_extractive=True):
+    def generate(self, question, citations, redactor, *, as_of=None, allow_extractive=True, context_question=None):
         chosen = []
         for citation in citations:
             if citation.score < max(0.25, citations[0].score * 0.55):
@@ -450,13 +488,28 @@ class Hub:
             chosen.append(citation)
         if not chosen:
             return NO_ANSWER, "extractive", None, [], []
+        # A complete labelled list can be quoted directly. Avoid a slow model call
+        # that may truncate the list or omit rows already present in the evidence.
+        if allow_extractive and re.search(r"секци|раздел|критери|оценива|sections?|criteria|categories", question, re.I):
+            extracted = extractive_answer(question, chosen)
+            if re.search(r"(?m)^.{2,60}\s+[—–-]\s+\S", extracted):
+                safe = redactor.apply(extracted, "answer.text")
+                references = {int(number) for number in re.findall(r"\[([1-9]\d{0,2})\]", safe.text)}
+                used = [item for item in chosen if item.number in references]
+                if used:
+                    return safe.text, "extractive", None, used, safe.hits
+        fallback_tokens = None
         if self.settings.chat_model:
             try:
                 model_question = f"{question}\nReference date: {as_of.isoformat()}" if as_of else question
+                if context_question:
+                    model_question = f"Полный вопрос для контекста: {context_question}\nОтветь только на эту часть: {model_question}"
                 raw, tokens = self.model.answer(model_question, chosen)
                 safe = redactor.apply(normalized(raw), "answer.text")
                 if safe.text.strip() == "NO_ANSWER":
-                    return NO_ANSWER, self.settings.chat_model, tokens, [], safe.hits
+                    if not allow_extractive:
+                        return NO_ANSWER, self.settings.chat_model, tokens, [], safe.hits
+                    fallback_tokens = tokens
                 references = {int(number) for number in re.findall(r"\[([1-9]\d{0,2})\]", safe.text)}
                 if references and references <= {item.number for item in chosen}:
                     used = [item for item in chosen if item.number in references]
@@ -468,7 +521,7 @@ class Hub:
         safe = redactor.apply(extractive_answer(question, chosen), "answer.text")
         references = {int(number) for number in re.findall(r"\[([1-9]\d{0,2})\]", safe.text)}
         used = [item for item in chosen if item.number in references]
-        return safe.text or NO_ANSWER, "extractive", None, used, safe.hits
+        return safe.text or NO_ANSWER, "extractive", fallback_tokens, used, safe.hits
 
     def catalog(self, session):
         with self.db.connect() as connection:
@@ -479,19 +532,23 @@ class Hub:
                 {"id": row["id"], "source_id": row["source_id"], "kind": row["kind"], "version": row["version"],
                  "title": redactor.apply(row["title"], "catalog.title").text,
                  "source_name": redactor.apply(row["source_name"], "catalog.source").text,
-                 "chunks": row["chunks"], "updated_at": row["updated_at"]}
+                 "source_status": row["source_status"], "chunks": row["chunks"], "updated_at": row["updated_at"],
+                 "warning": SOURCE_CHANGED if row["changed_at"] else None}
                 for row in connection.execute(
                     f"""SELECT d.id, d.source_id, d.title, d.version, d.updated_at, s.kind, s.name AS source_name,
+                       s.status AS source_status, f.changed_at,
                        (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunks
                        FROM documents d JOIN sources s ON d.source_id = s.id
+                       LEFT JOIN source_freshness f ON f.source_id=s.id
                        WHERE d.source_id IN ({slots}) ORDER BY d.updated_at DESC, d.title""", allowed,
                 )
             ] if allowed else []
         self.telemetry.record("catalog", session, decisions=decisions)
         return items
 
-    def document(self, session, uid):
+    def document(self, session, uid, *, version=None):
         started = perf_counter()
+        failure = None
         with self.db.connect() as connection:
             locator = connection.execute("SELECT source_id FROM documents WHERE id = ?", (uid,)).fetchone()
             allowed, decisions = scope(connection, session, "read", [locator["source_id"]] if locator else [None])
@@ -499,27 +556,49 @@ class Hub:
                 result, masks = None, []
             else:
                 row = connection.execute(
-                    """SELECT d.*, s.name AS source_name FROM documents d JOIN sources s ON d.source_id = s.id
+                    """SELECT d.*, s.name AS source_name, f.changed_at FROM documents d JOIN sources s ON d.source_id = s.id
+                       LEFT JOIN source_freshness f ON f.source_id=s.id
                        WHERE d.id = ?""", (uid,),
                 ).fetchone()
-                result, masks = self.document_data(connection, row)
+                try:
+                    result, masks = self.document_data(connection, row, version=version)
+                except HubError as error:
+                    failure, result, masks = error, None, []
         self.telemetry.record(
-            "document", session, started=started, outcome="ok" if result else "denied", decisions=decisions, hits=masks,
+            "document", session, started=started, outcome="not_found" if failure else "ok" if result else "denied", decisions=decisions, hits=masks,
             matches=[{"source_id": row["source_id"], "document_id": uid}] if result else [],
         )
+        if failure:
+            raise failure
         if not result:
             raise HubError(404, "Документ не найден или недоступен.")
         return result
 
-    def document_data(self, connection, row):
+    def document_data(self, connection, row, *, version=None):
+        row = dict(row)
+        historical = version is not None and version != row["version"]
+        if historical:
+            snapshot = connection.execute(
+                "SELECT * FROM document_snapshots WHERE document_id=? AND version=?", (row["id"], version),
+            ).fetchone()
+            if not snapshot:
+                raise HubError(404, "Текст этой версии не сохранён. История доступна для новых индексаций.")
+            meta = connection.execute(
+                "SELECT indexed_at FROM document_versions WHERE document_id=? AND version=?", (row["id"], version),
+            ).fetchone()
+            row.update(title=snapshot["title"], body=snapshot["body"], url=snapshot["url"], version=version,
+                       updated_at=meta["indexed_at"])
         redactor = self.redactor(connection)
         values = {
             field: redactor.apply(row[column] or "", "document." + field)
             for field, column in (("text", "body"), ("title", "title"), ("url", "url"), ("source_name", "source_name"))
         }
         versions = [dict(version) for version in connection.execute(
-            """SELECT version, indexed_at, chunk_count FROM document_versions WHERE document_id = ?
-               ORDER BY version DESC""", (row["id"],),
+            """SELECT v.version, v.indexed_at, v.chunk_count,
+                      (v.version = d.version OR EXISTS (SELECT 1 FROM document_snapshots x
+                       WHERE x.document_id=v.document_id AND x.version=v.version)) AS available
+               FROM document_versions v JOIN documents d ON d.id=v.document_id WHERE v.document_id = ?
+               ORDER BY v.version DESC""", (row["id"],),
         )]
         entities = [
             {"kind": item["kind"], "value": redactor.apply(item["value"], "document.entity").text}
@@ -528,10 +607,13 @@ class Hub:
                    WHERE c.document_id = ? ORDER BY e.kind, e.value LIMIT 30""", (row["id"],),
             )
         ]
+        if historical:
+            entities = [{"kind": kind, "value": value} for kind, value in extract_entities(values["text"].text)]
         result = {field: value.text for field, value in values.items()}
         result.update(
             id=row["id"], source_id=row["source_id"], version=row["version"],
             updated_at=row["updated_at"], versions=versions, entities=entities,
+            warning=SOURCE_CHANGED if row["changed_at"] else None,
             url=http_link(result["url"]) or f'/#document/{row["id"]}',
         )
         return result, [hit for value in values.values() for hit in value.hits]
@@ -600,11 +682,13 @@ class Hub:
     def put_grant(self, session, data):
         require_role(session, "admin", "security")
         with self.db.connect(write=True) as connection:
-            person = connection.execute("SELECT 1 FROM principals WHERE id = ? AND active = 1", (data.principal_id,)).fetchone()
+            person = connection.execute("SELECT role FROM principals WHERE id = ? AND active = 1", (data.principal_id,)).fetchone()
             source = connection.execute("SELECT 1 FROM sources WHERE id = ?", (data.source_id,)).fetchone()
             if not person or not source:
                 raise HubError(404, "Участник или источник не найден.")
             if data.search or data.read:
+                if person["role"] == "admin":
+                    raise HubError(422, "Для чтения знаний создайте отдельного участника с ролью пользователя.")
                 connection.execute(
                     """INSERT INTO grants VALUES (?, ?, ?, ?) ON CONFLICT (principal_id, source_id)
                        DO UPDATE SET can_search = excluded.can_search, can_read = excluded.can_read""",
@@ -633,13 +717,14 @@ class Hub:
                 (uid, data.model_dump_json()),
             )
         self.telemetry.record("rule.update", session)
-        return {"id": uid, **data.model_dump()}
+        return {"id": uid, **data.model_dump(), "warnings": rule_warnings(data)}
 
     def test_rule(self, session, data):
         require_role(session, "admin", "security")
         rule = Rule.build("test", data.rule.model_copy(update={"enabled": True}))
         result = Redactor(self.key, [rule]).apply(data.text, "test")
-        return {"output": result.text, "matches": result.spans, "count": len(result.spans)}
+        return {"output": result.text, "matches": result.spans, "count": len(result.spans),
+                "warnings": rule_warnings(data.rule, text=data.text, spans=result.spans)}
 
     def dashboard(self, session, days):
         require_role(session, "admin", "security")

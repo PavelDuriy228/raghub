@@ -1,10 +1,12 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .config import MIN_REFRESH_INTERVAL_MINUTES
 
 Role = Literal["admin", "owner", "security", "agent", "user"]
-SourceKind = Literal["google_docs", "google_drive", "github", "upload"]
+SourceKind = Literal["notion", "yandex_disk", "github", "gitlab", "jira", "confluence", "internal_api", "upload"]
 Scope = Literal["index", "response", "both"]
 Action = Literal["label", "last4", "remove", "hash"]
 MAX_TOP_K = 12
@@ -39,10 +41,18 @@ class Citation(BaseModel):
     score: float
 
 
+class SourceWarning(BaseModel):
+    source_id: str
+    source_name: str
+    message: str
+
+
 class SearchResult(BaseModel):
     request_id: str
     strategy: str
     hits: list[Citation]
+    warnings: list[SourceWarning] = Field(default_factory=list)
+    warnings: list[SourceWarning] = Field(default_factory=list)
 
 
 class AnswerResult(BaseModel):
@@ -51,6 +61,8 @@ class AnswerResult(BaseModel):
     citations: list[Citation]
     model: str
     status: Literal["answered", "no_answer"]
+    warnings: list[SourceWarning] = Field(default_factory=list)
+    warnings: list[SourceWarning] = Field(default_factory=list)
 
 
 class SourceSummary(BaseModel):
@@ -62,9 +74,12 @@ class SourceSummary(BaseModel):
     chunks: int
     last_sync: str | None
     detail: str | None
+    warning: str | None = None
     fixture: bool = False
     manageable: bool = False
     config: dict = Field(default_factory=dict)
+    schedule: dict | None = None
+    warning: str | None = None
 
 
 class DocumentResult(BaseModel):
@@ -78,6 +93,8 @@ class DocumentResult(BaseModel):
     text: str
     versions: list[dict]
     entities: list[dict]
+    warning: str | None = None
+    warning: str | None = None
 
 
 class SourceInput(Input):
@@ -86,10 +103,44 @@ class SourceInput(Input):
     document_ids: list[str] = Field(default_factory=list, max_length=12)
     repository: str = Field(default="", max_length=150)
     ref: str = Field(default="", max_length=150)
+    base_url: str = Field(default="", max_length=2048)
+    edition: Literal["cloud", "server"] = "cloud"
+    username: str = Field(default="", max_length=254)
+    jql: str = Field(default="", max_length=2000)
+    space: str = Field(default="", max_length=128)
+    include_blogs: bool = False
+    include_comments: bool = False
+    include_labels: bool = False
+    max_documents: int = Field(default=200, ge=1, le=1000)
+    auth_mode: Literal["none", "bearer", "basic"] = "bearer"
+    items_path: str = Field(default="items", max_length=150)
+    id_field: str = Field(default="id", max_length=150)
+    title_field: str = Field(default="title", max_length=150)
+    text_field: str = Field(default="text", max_length=150)
+    url_field: str = Field(default="url", max_length=150)
+    next_field: str = Field(default="next", max_length=150)
+    text_format: Literal["text", "html"] = "text"
 
 
 class SyncInput(Input):
     token: str = Field(default="", max_length=4096, repr=False)
+
+
+class ScheduleInput(Input):
+    interval_minutes: int = Field(default=0, ge=0, le=43200, description="Интервал проверки в минутах. 0 отключает расписание.")
+    refresh_interval_minutes: int = Field(
+        default=0, ge=0, le=43200,
+        description=f"{MIN_REFRESH_INTERVAL_MINUTES}–43200 минут до обновления индекса после изменений. 0 — в 03:00 МСК.",
+        json_schema_extra={"anyOf": [{"const": 0}, {"minimum": MIN_REFRESH_INTERVAL_MINUTES}]},
+    )
+    token_env: str = Field(default="", pattern=r"^(?:RAGHUB_SOURCE_TOKEN_[A-Z0-9_]+)?$", max_length=100)
+
+    @field_validator("refresh_interval_minutes")
+    @classmethod
+    def validate_refresh_interval(cls, value):
+        if 0 < value < MIN_REFRESH_INTERVAL_MINUTES:
+            raise ValueError(f"Укажите 0 для ночного обновления или не менее {MIN_REFRESH_INTERVAL_MINUTES} минут.")
+        return value
 
 
 class SourceCheckInput(SourceInput):

@@ -28,20 +28,21 @@ class EnterpriseAnswerTests(unittest.TestCase):
         app = create_app(Settings(database=Path(work) / "test.sqlite3", admin_key=key))
         self.client = self.enterContext(TestClient(app, headers={"X-API-Key": key}))
         self.hub = app.state.hub
+        self.reader = self.client.post("/api/v1/admin/principals", json={"name": "Reader", "role": "user"}).json()
 
     def upload(self, *documents):
         source = self.client.post("/api/v1/admin/sources", json={"kind": "upload", "name": "Regression"})
         source.raise_for_status()
         uid = source.json()["id"]
         self.client.put("/api/v1/admin/access", json={
-            "principal_id": "admin", "source_id": uid, "search": True, "read": True,
+            "principal_id": self.reader["id"], "source_id": uid, "search": True, "read": True,
         }).raise_for_status()
         self.client.post(f"/api/v1/admin/sources/{uid}/upload", files=[
             ("files", (name, text.encode(), "text/plain")) for name, text in documents
         ]).raise_for_status()
 
     def answer(self, query, **kwargs):
-        response = self.client.post("/api/v1/answer", json={"query": query, **kwargs})
+        response = self.client.post("/api/v1/answer", headers={"X-API-Key": self.reader["api_key"]}, json={"query": query, **kwargs})
         response.raise_for_status()
         result = response.json()
         self.assertEqual({int(n) for n in re.findall(r"\[(\d+)\]", result["answer"])},

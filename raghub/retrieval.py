@@ -129,7 +129,7 @@ class CompatibleModel:
             "model": self.settings.chat_model,
             "temperature": 0,
             **({"reasoning_effort": self.settings.reasoning_effort} if self.settings.reasoning_effort else {}),
-            "max_tokens": 550,
+            "max_tokens": 1200,
             "messages": [
                 {"role": "system", "content": (
                     "Ответь на языке вопроса, используя только факты из фрагментов. "
@@ -227,6 +227,9 @@ def requested_fields(question: str) -> list[re.Pattern]:
     # often shares no words with the question that asks for it.
     fields = []
     for intent, value in (
+        (r"(?:какую|какая|какой|which|what)\s+(?:LLM|модел\w*|model)",
+         r"(?:модел\w*|model\w*|LLM|промпт|prompt)[^\n!?]*(?:[A-Z][A-Za-z0-9._-]*|\d)"),
+        (r"провайдер|provider", r"провайдер|provider|промпт[^\n]*улета|prompt[^\n]*sent|API|через|запрос к"),
         (r"ticket|tracking|issue id|тикет", r"\b[A-Z][A-Z0-9]+-\d+\b"),
         (r"\bdate\b|дат[аыу]", r"\b20\d{2}-\d{2}-\d{2}\b"),
         (r"tagging|tagged|маркиров|помеч", r"tag\w*[^.!?\n]*(?:with|version)|верси\w* модел"),
@@ -270,6 +273,7 @@ def extractive_answer(question: str, citations: list[Citation]) -> str:
             _, citation, block = max(blocks, key=lambda item: item[0])
             citations = [citation.model_copy(update={"quote": block})]
     paragraphs = []
+    listed_paragraphs = []
     seen = set()
     broad_fields = bool(re.search(r"what caused|policy exception|verif\w*.*\bSLO", question, re.I))
     updates = []
@@ -307,8 +311,31 @@ def extractive_answer(question: str, citations: list[Citation]) -> str:
 
         scored = sorted(candidates, key=lambda item: (-score(item), item[0]))
         selected = {i for i, line in scored[:(8 if broad_fields else 3)] if score((i, line)) > 0}
+        list_entry = False
         if procedure:
             selected = {i for i, _ in candidates}
+        if re.search(r"секци|раздел|критери|оценива|sections?|criteria|categories", question, re.I):
+            # A list's values often have no words in common with the question.
+            # Keep its labelled rows with the introduction that establishes context.
+            for i, line in enumerate(sentences):
+                if not line.rstrip().endswith(":") or not (
+                    query.intersection(terms(line)) or re.search(r"секци|раздел|критери|оценива|sections?|criteria|categories", line, re.I)
+                ):
+                    continue
+                rows = []
+                for j in range(i + 1, min(len(sentences), i + 25)):
+                    value = sentences[j].strip()
+                    if not value:
+                        continue
+                    if re.match(r"(?:шаг|step)\s+\d+", value, re.I):
+                        break
+                    if re.match(r"(?:.{2,60}\s+[—–-]\s+\S|[-*•]\s+\S|\d+[.)]\s+\S)", value):
+                        rows.append(j)
+                    else:
+                        break
+                if rows:
+                    selected = set([i, *rows])
+                    list_entry = True
         # Preserve labelled fields and their neighbouring task title together.
         for i, line in candidates:
             if not broad_fields and any(field.search(line) for field in fields):
@@ -325,9 +352,11 @@ def extractive_answer(question: str, citations: list[Citation]) -> str:
                     continue
                 seen.add(line)
                 lines.append(line)
-        evidence = " ".join(lines)
+        evidence = ("\n" if list_entry else " ").join(lines)
         if evidence:
-            paragraphs.append(f"{evidence} [{citation.number}]")
+            (listed_paragraphs if list_entry else paragraphs).append(f"{evidence} [{citation.number}]")
+    if listed_paragraphs:
+        return "\n\n".join(listed_paragraphs)
     if updates:
         paragraphs.append("The explicit updated target supersedes the earlier proposal."
                           + " " + " ".join(f"{line} [{number}]" for line, _, number in updates))

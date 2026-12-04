@@ -1,12 +1,30 @@
 name: raghub
 
 services:
+  demo-sources:
+    image: raghub-app
+    pull_policy: never
+    command: ["/opt/venv/bin/python", "-m", "raghub.demo_upstream"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   app:
     build: .
+    image: raghub-app
+    depends_on:
+      demo-sources:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${RAGHUB_PORT:-8000}:8000"
-    environment:
+    environment: &hub-environment
       RAGHUB_DEMO: "${RAGHUB_DEMO:-1}"
+      RAGHUB_DEMO_HTTP: "1"
       RAGHUB_DATABASE: /data/hub.sqlite3
       RAGHUB_ADMIN_KEY: "${RAGHUB_ADMIN_KEY:-}"
       RAGHUB_MODEL_URL: "${RAGHUB_MODEL_URL:-}"
@@ -15,12 +33,20 @@ services:
       RAGHUB_MODEL_TIMEOUT: "${RAGHUB_MODEL_TIMEOUT:-180}"
       RAGHUB_REASONING_EFFORT: "${RAGHUB_REASONING_EFFORT:-}"
       RAGHUB_EMBEDDING_MODEL: "${RAGHUB_EMBEDDING_MODEL:-}"
-      RAGHUB_GOOGLE_CLIENT_ID: "${RAGHUB_GOOGLE_CLIENT_ID:-}"
-      RAGHUB_GOOGLE_CLIENT_SECRET: "${RAGHUB_GOOGLE_CLIENT_SECRET:-}"
-      RAGHUB_GOOGLE_REDIRECT_URI: "${RAGHUB_GOOGLE_REDIRECT_URI:-http://localhost:8000/api/v1/admin/google/callback}"
-    extra_hosts:
+      RAGHUB_CONNECTOR_ORIGINS: "${RAGHUB_CONNECTOR_ORIGINS:-}"
+      RAGHUB_SOURCE_TOKEN_NOTION: "${RAGHUB_SOURCE_TOKEN_NOTION:-}"
+      RAGHUB_SOURCE_TOKEN_JIRA: "${RAGHUB_SOURCE_TOKEN_JIRA:-}"
+      RAGHUB_SOURCE_TOKEN_CONFLUENCE: "${RAGHUB_SOURCE_TOKEN_CONFLUENCE:-}"
+      RAGHUB_SOURCE_TOKEN_GITHUB: "${RAGHUB_SOURCE_TOKEN_GITHUB:-}"
+      RAGHUB_SOURCE_TOKEN_GITLAB: "${RAGHUB_SOURCE_TOKEN_GITLAB:-}"
+      RAGHUB_SOURCE_TOKEN_YANDEX: "${RAGHUB_SOURCE_TOKEN_YANDEX:-}"
+      RAGHUB_SOURCE_TOKEN_INTERNAL_API: "${RAGHUB_SOURCE_TOKEN_INTERNAL_API:-}"
+      RAGHUB_YANDEX_CLIENT_ID: "${RAGHUB_YANDEX_CLIENT_ID:-}"
+      RAGHUB_YANDEX_CLIENT_SECRET: "${RAGHUB_YANDEX_CLIENT_SECRET:-}"
+      RAGHUB_YANDEX_REDIRECT_URI: "${RAGHUB_YANDEX_REDIRECT_URI:-http://localhost:8000/api/v1/admin/yandex/callback}"
+    extra_hosts: &hub-extra-hosts
       - "host.docker.internal:host-gateway"
-    volumes:
+    volumes: &hub-volumes
       - hub-data:/data
     security_opt:
       - no-new-privileges:true
@@ -30,6 +56,20 @@ services:
       timeout: 3s
       retries: 4
       start_period: 30s
+
+  source-checker:
+    image: raghub-app
+    pull_policy: never
+    command: ["/opt/venv/bin/python", "-m", "raghub.scheduler"]
+    depends_on:
+      app:
+        condition: service_healthy
+    environment: *hub-environment
+    extra_hosts: *hub-extra-hosts
+    volumes: *hub-volumes
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   hub-data:

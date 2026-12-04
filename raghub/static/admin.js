@@ -4,6 +4,7 @@ import {
 } from "./ui.js";
 
 function accessCell(person, source, grant) {
+  if (person.role === "admin") return '<td><span class="muted small">Требуется роль пользователя</span></td>';
   return `<td><div class="matrix-cell" data-person="${esc(person.id)}" data-source="${esc(source.id)}">
     ${[["search", "Поиск"], ["read", "Чтение"]].map(([key, title]) => `<label><input type="checkbox" name="${key}"
       ${grant?.["can_" + key] ? "checked" : ""} ${person.active ? "" : "disabled"}
@@ -16,7 +17,7 @@ export async function access(ticket, sourceId) {
   const button = isAdmin() ? `<button type="button" class="btn primary" id="new-principal">${icon("plus")}Создать участника</button>` : "";
   const grants = new Map(data.grants.map(item => [item.principal_id + ":" + item.source_id, item]));
   const active = data.principals.filter(person => person.active);
-  if (!put(ticket, `${page("Права доступа", "Доступ задаётся к каждому источнику. Для агента действует пересечение его прав и прав пользователя.", button)}
+  if (!put(ticket, `${page("Политика доступа", "Доступ задаётся к каждому источнику. Для агента действует пересечение его прав и прав пользователя.", button)}
     ${data.sources.length ? `<section class="panel panel-pad">
       <form class="form-grid" id="access-check">
         <h2>Проверить доступ</h2>
@@ -172,7 +173,10 @@ function ruleEditor(rule) {
         <label class="field">Название<input name="name" value="${esc(rule.name)}" required minlength="2" maxlength="80"></label>
         <label class="field">Этап<select name="scope">${Object.entries(scopeNames).map(([key, text]) => option(key, text, rule.scope)).join("")}</select></label>
       </div>
-      <label class="field">Регулярное выражение<textarea class="mono" name="pattern" rows="2" required maxlength="600" spellcheck="false">${esc(rule.pattern)}</textarea></label>
+      <label class="field">Регулярное выражение<span class="regex-editor">
+        <span class="regex-preview" aria-hidden="true"></span>
+        <textarea name="pattern" rows="2" required maxlength="600" spellcheck="false">${esc(rule.pattern)}</textarea>
+      </span></label>
       <div class="form-grid two">
         <label class="field">Действие<select name="action">${Object.entries(actionNames).map(([key, text]) => option(key, text, rule.action)).join("")}</select></label>
         <label class="field" id="rule-label">Метка<input class="mono" name="label" value="${esc(rule.label)}" pattern="[A-Z][A-Z0-9_]{1,39}" maxlength="40"></label>
@@ -188,6 +192,7 @@ function ruleEditor(rule) {
         </div>
       </details>
       <p class="form-error" role="alert"></p>
+      <p class="small" id="rule-warnings" role="status"></p>
       <div class="row"><label class="check-field"><input name="enabled" type="checkbox" ${rule.enabled ? "checked" : ""}> Правило включено</label>
         <span class="spacer"></span><button class="btn primary" type="submit">Сохранить</button>
       </div>
@@ -229,7 +234,7 @@ function highlight(text, matches) {
 export async function rules(ticket) {
   const rules = await api("/admin/rules");
   const active = rules.find(rule => rule.id === state.ruleId) || blankRule;
-  if (!put(ticket, `${page("Маскирование", "Настраивайте обработку чувствительных данных и проверяйте правила на примерах.",
+  if (!put(ticket, `${page("Обфускация", "Настраивайте обработку чувствительных данных и проверяйте правила на примерах.",
     `<button class="btn primary" type="button" id="new-rule">${icon("plus")}Добавить правило</button>`)}
     <div class="rule-layout">
       <aside class="panel"><div class="panel-head"><h2>Правила</h2>${pill(number(rules.length))}</div>
@@ -242,6 +247,16 @@ export async function rules(ticket) {
     btn.onclick = () => { state.ruleId = btn.dataset.rule; refresh(); };
   });
   const form = $("#rule-editor");
+  const pattern = form.elements.pattern;
+  const preview = $(".regex-preview", form);
+  const paint = () => {
+    const tokens = pattern.value.split(/(\\[\s\S]|\{\d+(?:,\d*)?\}|[()[\]^$|?*+.])/u);
+    preview.innerHTML = tokens.map((token, index) => index % 2 ? "<b>" + esc(token) + "</b>" : esc(token)).join("") + "\n";
+    preview.scrollTop = pattern.scrollTop;
+  };
+  pattern.oninput = paint;
+  pattern.onscroll = () => { preview.scrollTop = pattern.scrollTop; };
+  paint();
   form.onsubmit = event => {
     event.preventDefault();
     run(event.submitter, form, async () => {
@@ -249,6 +264,7 @@ export async function rules(ticket) {
         method: active.id ? "PUT" : "POST", data: ruleData(form),
       });
       state.ruleId = data.id;
+      for (const warning of data.warnings || []) toast(warning);
       toast("Правило сохранено");
       refresh();
     });
@@ -260,6 +276,7 @@ export async function rules(ticket) {
       const result = await api("/admin/rules/test", {method: "POST", data: {rule: ruleData(form), text}});
       $("#sample-result").textContent = result.output || "⟨пусто⟩";
       $("#sample-count").textContent = "Совпадений: " + result.count;
+      $("#rule-warnings").textContent = (result.warnings || []).join(" ");
       $("#sample-highlight").innerHTML = highlight(text, result.matches);
       $("#sample-highlight").hidden = !result.count;
     });
@@ -269,11 +286,11 @@ export async function rules(ticket) {
 const operationNames = {
   answer: "Ответ", search: "Поиск", document: "Документ", sources: "Список источников", catalog: "Каталог",
   authentication: "Аутентификация", authorization: "Проверка роли", "source.create": "Подключение источника",
-  "source.sync": "Синхронизация", "grant.update": "Изменение прав", "grant.check": "Проверка прав", "rule.update": "Изменение правила",
+  "source.sync": "Синхронизация", "source.schedule": "Настройка расписания", "source.schedule.check": "Проверка источника", "source.schedule.run": "Обновление по расписанию", "grant.update": "Изменение прав", "grant.check": "Проверка прав", "rule.update": "Изменение правила",
   "principal.create": "Выпуск ключа", "principal.revoke": "Отзыв ключа", feedback: "Оценка ответа",
 };
 
-const reasonNames = {explicit_grant: "Выдано право", default_deny: "Нет права", source_unavailable: "Источник недоступен", not_found: "Запись не найдена", invalid_credentials: "Нет действующего ключа", role_forbidden: "Роль не допускает операцию"};
+const reasonNames = {separate_reader_required: "Требуется отдельная роль для чтения", explicit_grant: "Выдано право", default_deny: "Нет права", source_unavailable: "Источник недоступен", not_found: "Запись не найдена", invalid_credentials: "Нет действующего ключа", role_forbidden: "Роль не допускает операцию"};
 const denies = event => event.outcome === "denied" || event.decisions.some(item => item.decision === "deny");
 
 function auditRows(events) {
@@ -292,6 +309,7 @@ function auditDetail(event) {
   const models = [event.model, event.tokens === null ? "" : event.tokens + " токенов", event.duration_ms + " мс"].filter(Boolean);
   showModal("Событие аудита", `<div class="stack">
     <div><h3>${esc(operationNames[event.operation] || event.operation)}</h3><p class="muted small">${date(event.ts)} · ${esc(event.actor_name || "Не определён")} · ${esc(models.join(" · "))}</p></div>
+    <p class="small muted wrap">Клиент: ${esc(event.client_id || "—")} · Поиск: ${esc(event.strategy || "—")} · Reranking: ${esc(event.rerank || "—")}</p>
     ${event.query ? `<p class="wrap">${esc(event.query)}</p>` : ""}
     <div><h3>Решения политики</h3>
     ${event.decisions.length ? `<ul class="detail-list">${event.decisions.map(item => `<li class="small">

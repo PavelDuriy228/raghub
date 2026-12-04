@@ -3,4 +3,8 @@
 !requirements.txt
 !raghub
 !raghub/**
+!documents/
+!documents/test-import/
+!documents/test-import/*.docx
+!documents/test-import/*.pdf
 raghub/**/__pycache__

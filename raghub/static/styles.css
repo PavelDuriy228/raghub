@@ -100,8 +100,7 @@ svg.icon { width: 18px; height: 18px; flex: 0 0 auto; vertical-align: middle; }
 .metric-value { font-size: 2rem; font-weight: 730; letter-spacing: -.055em; line-height: 1.15; margin: 10px 0 6px; font-variant-numeric: tabular-nums; }
 .metric-foot { font-size: .8125rem; color: var(--muted); }
 .tile-icon, .source-icon { display: inline-grid; place-items: center; width: 35px; height: 35px; border-radius: 9px; background: var(--violet-light); color: var(--violet); flex: 0 0 auto; }
-.tile-icon.blue, .source-icon.google_docs { background: #e8f0ff; color: #245eb6; }
-.source-icon.google_drive { background: #e5f4e9; color: #226e51; }
+.tile-icon.blue, .source-icon.yandex_disk { background: #e8f0ff; color: #245eb6; }
 .tile-icon.green, .source-icon.upload { background: #e3f7ef; color: #167356; }
 .tile-icon.amber { background: var(--amber-bg); color: var(--amber); }
 .source-icon.github { color: #414064; background: #eeeafa; }
@@ -253,3 +252,5 @@ dialog::backdrop { background: #16193885; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; }
 }
+
+.catalog-group > summary { cursor: pointer; padding: 1rem; font-weight: 600; }

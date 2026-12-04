@@ -7,7 +7,8 @@ RUN python -m venv /opt/venv && \
 
 FROM python:3.13-slim-trixie
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    RAGHUB_DATABASE=/data/hub.sqlite3
 WORKDIR /app
 RUN groupadd --gid 10001 raghub && \
     useradd --uid 10001 --gid raghub --no-create-home raghub && \
@@ -15,6 +16,7 @@ RUN groupadd --gid 10001 raghub && \
 
 COPY --from=dependencies /opt/venv /opt/venv
 COPY raghub ./raghub
+COPY documents/test-import/*.docx documents/test-import/*.pdf ./documents/test-import/
 USER raghub
 EXPOSE 8000
 CMD ["/opt/venv/bin/python", "-m", "uvicorn", "raghub.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

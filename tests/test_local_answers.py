@@ -20,6 +20,7 @@ class LocalAnswerTests(unittest.TestCase):
         key = "local-answer-test-" + "x" * 32
         settings = Settings(database=Path(work) / "local.sqlite3", admin_key=key)
         self.client = self.enterContext(TestClient(create_app(settings), headers={"X-API-Key": key}))
+        self.reader = self.client.post("/api/v1/admin/principals", json={"name": "Reader", "role": "user"}).json()
 
     def upload(self, name, documents, *, accessible=True):
         response = self.client.post(f"{BASE}/admin/sources", json={"kind": "upload", "name": name})
@@ -27,7 +28,7 @@ class LocalAnswerTests(unittest.TestCase):
         source_id = response.json()["id"]
         if accessible:
             grant = self.client.put(f"{BASE}/admin/access", json={
-                "principal_id": "admin", "source_id": source_id, "search": True, "read": True,
+                "principal_id": self.reader["id"], "source_id": source_id, "search": True, "read": True,
             })
             self.assertEqual(grant.status_code, 204, grant.text)
         for start in range(0, len(documents), 5):
@@ -38,7 +39,7 @@ class LocalAnswerTests(unittest.TestCase):
         return source_id
 
     def answer(self, query, **kwargs):
-        response = self.client.post(f"{BASE}/answer", json={"query": query, **kwargs})
+        response = self.client.post(f"{BASE}/answer", headers={"X-API-Key": self.reader["api_key"]}, json={"query": query, **kwargs})
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
@@ -212,7 +213,7 @@ class LocalAnswerTests(unittest.TestCase):
         self.assertEqual(clarification["citations"], [])
 
         arguments = {"query": query, "source_ids": [source], "as_of": "2026-04-04"}
-        ret = self.client.post("/mcp", json={
+        ret = self.client.post("/mcp", headers={"X-API-Key": self.reader["api_key"]}, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "answer_knowledge", "arguments": arguments},
         })

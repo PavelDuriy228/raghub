@@ -38,9 +38,9 @@ def score_answer(prediction, reference):
     }
 
 
-def index_documents(hub, session, rows):
+def index_documents(hub, session, rows, reader_id):
     source_id = hub.create_source(session, SourceInput(kind="upload", name="EnterpriseRAG-Bench"))["id"]
-    hub.put_grant(session, GrantInput(principal_id="admin", source_id=source_id, search=True, read=True))
+    hub.put_grant(session, GrantInput(principal_id=reader_id, source_id=source_id, search=True, read=True))
     for start in range(0, len(rows), 20):
         batch = rows[start:start + 20]
         hub.sync(session, source_id, uploads=[
@@ -152,7 +152,10 @@ def main():
         app = create_app(settings)
         with TestClient(app, headers={"X-API-Key": key}) as client:
             hub = app.state.hub
-            document_ids = index_documents(hub, hub.login(key, ""), documents)
+            reader = client.post(API + "/admin/principals", json={"name": "Benchmark reader", "role": "user"})
+            reader.raise_for_status()
+            document_ids = index_documents(hub, hub.login(key, ""), documents, reader.json()["id"])
+            client.headers["X-API-Key"] = reader.json()["api_key"]
             results = []
             for question in questions:
                 result = evaluate_question(client, hub.db, question, document_ids, args.top_k, args.as_of)

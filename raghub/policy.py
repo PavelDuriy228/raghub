@@ -38,6 +38,7 @@ class Principal:
 class Session:
     actor: Principal
     user: Principal | None = None
+    client_id: str = ""
 
     @property
     def viewer(self):
@@ -91,12 +92,13 @@ def scope(connection, session: Session, action: str, source_ids: list[str] | Non
         can_access = True
         for person in people:
             grant = grants[person.id].get(source_id)
-            permitted = bool(grant and grant["can_" + action])
+            separate_role = person.role == "admin"
+            permitted = bool(not separate_role and grant and grant["can_" + action])
             decisions.append({
                 "source_id": source_id, "principal_id": person.id, "action": action,
                 "decision": "allow" if permitted else "deny",
-                "reason": "explicit_grant" if permitted else "default_deny",
-                "rule": f"grant:{person.id}:{source_id}:{action}" if permitted else "default-deny",
+                "reason": "separate_reader_required" if separate_role else "explicit_grant" if permitted else "default_deny",
+                "rule": "management-role" if separate_role else f"grant:{person.id}:{source_id}:{action}" if permitted else "default-deny",
             })
             can_access &= permitted
         # A failed refresh leaves the previous committed index available.

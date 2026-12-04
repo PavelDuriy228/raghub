@@ -106,6 +106,20 @@ def normalized(text: str) -> str:
     )
 
 
+def rule_warnings(definition: RuleInput, *, text="", spans=()):
+    """Advisory heuristics; actual execution is bounded by regex timeouts."""
+    warnings = []
+    if regex.search(r"(?<!\\)\.(?:\*|\+)(?!\?)", definition.pattern):
+        warnings.append("Жадный .* или .+ может скрыть несколько значений вместе. Ограничьте длину или используйте нежадный квантификатор.")
+    if regex.search(r"\([^)]*[+*][^)]*\)[+*{]", definition.pattern):
+        warnings.append("Вложенные повторения могут замедлить проверку. Упростите выражение; действует ограничение времени.")
+    if regex.search(r"\\d\{(?:10|12)\}", definition.pattern) and not regex.search(r"ИНН|инн|inn", definition.pattern):
+        warnings.append("Числа из 10–12 цифр могут быть идентификаторами, а не ИНН. Проверьте отрицательные примеры и исключения.")
+    if text and sum(stop - start for start, stop in spans) / len(text) > 0.6:
+        warnings.append("Правило скрывает больше 60% образца. Проверьте возможные ложные срабатывания.")
+    return warnings
+
+
 def presets() -> list[tuple[str, RuleInput]]:
     definitions = [
         ("private_key", "Приватный ключ", r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", "PRIVATE_KEY"),

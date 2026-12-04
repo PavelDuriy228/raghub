@@ -7,14 +7,14 @@ import {
 } from "./ui.js";
 
 const screens = {
-  overview: {label: "Обзор", icon: "overview", show: overview, allowed: canAudit},
+  overview: {label: "Мониторинг", icon: "overview", show: overview, allowed: canAudit},
   chat: {label: "Ассистент", icon: "chat", show: chat},
   sources: {label: "Источники", icon: "sources", show: sources},
   catalog: {label: "Каталог знаний", icon: "catalog", show: catalog},
-  access: {label: "Права доступа", icon: "access", show: access, allowed: canAudit},
-  rules: {label: "Маскирование", icon: "rules", show: rules, allowed: canAudit},
+  access: {label: "Политика доступа", icon: "access", show: access, allowed: canAudit},
+  rules: {label: "Обфускация", icon: "rules", show: rules, allowed: canAudit},
   audit: {label: "Журнал аудита", icon: "audit", show: audit, allowed: canAudit},
-  api: {label: "API и MCP", icon: "code", show: apiDocs},
+  api: {label: "Агенты и API", icon: "code", show: apiDocs},
   document: {label: "Документ", icon: "catalog", show: documentDetail},
 };
 
@@ -22,7 +22,9 @@ function route() {
   const hash = location.hash.slice(1);
   if (!hash && location.pathname === "/docs") return ["api"];
   const [name, id] = hash.split("/");
-  return [Object.hasOwn(screens, name) ? name : canAudit() ? "overview" : "chat", id];
+  const aliases = {dash: "overview", mask: "rules"};
+  const screen = aliases[name] || name;
+  return [Object.hasOwn(screens, screen) ? screen : "chat", id];
 }
 
 function link(name, current) {
@@ -35,14 +37,11 @@ function link(name, current) {
 function chrome(current) {
   const account = state.account;
   const nav = $("#navigation");
-  nav.innerHTML = account ? `
-    <div class="nav-group"><span class="nav-caption">Рабочее пространство</span>
-      ${["overview", "chat", "sources", "catalog"].map(name => link(name, current)).join("")}
-    </div>
-    ${canAudit() ? `<div class="nav-group"><span class="nav-caption">Управление</span>
-      ${["access", "rules", "audit"].map(name => link(name, current)).join("")}</div>` : ""}` : "";
+  screens.chat.label = state.demo ? "Демо-агент" : "Ассистент";
+  nav.innerHTML = account ? ["overview", "sources", "catalog", "access", "rules", "audit", "api", "chat"]
+    .map(name => link(name, current)).join("") : "";
   $(".brand").href = canAudit() ? "#overview" : "#chat";
-  $("#session").innerHTML = `${link("api", current)}
+  $("#session").innerHTML = `<small class="sidebar-meta">${state.demo ? "Локальное демо" : "Рабочее пространство"}</small>
     <button class="session-button" id="account" type="button" aria-label="Сменить сеанс">
       <span class="avatar">${account ? esc(account.name.slice(0, 1)) : icon("user")}</span>
       <span class="session-label"><strong>${esc(account?.name || "Вход в платформу")}</strong><small>${esc(roles[account?.role] || "API-ключ")}</small></span>${icon("down")}
@@ -82,7 +81,7 @@ function loginFields() {
 }
 
 function openDefault() {
-  const next = canAudit() ? "#overview" : "#chat";
+  const next = "#chat";
   if (location.hash === next) refresh();
   else location.hash = next;
 }

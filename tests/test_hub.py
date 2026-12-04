@@ -50,7 +50,7 @@ class DemoTests(unittest.TestCase):
 
     def test_three_sources_and_useful_citations(self):
         response = self.client.get(BASE + "/sources", headers=ENGINEER)
-        self.assertEqual({source["kind"] for source in response.json()}, {"google_docs", "github", "upload"})
+        self.assertEqual({source["kind"] for source in response.json()}, {"notion", "yandex_disk", "github", "upload", "jira", "confluence", "gitlab", "internal_api"})
         for question, source, expected in (
             ("Какой срок возврата оплаты за подписку?", "demo-docs", "14 календарных дней"),
             ("Каков порядок эскалации инцидентов P1?", "demo-github", "5 минут"),
@@ -150,7 +150,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(entry["actor_id"], "demo-security")
         self.assertEqual(entry["decisions"], denied.json()["decisions"])
         self.assertEqual(self.client.post(path, headers=SECURITY, json={**data, "user_id": None}).status_code, 422)
-        self.assertEqual(self.client.get(BASE + "/sources", headers=GUEST).json()[0]["id"], "demo-files")
+        self.assertIn("demo-files", {s["id"] for s in self.client.get(BASE + "/sources", headers=GUEST).json()})
         response = self.client.put(BASE + "/admin/access", headers=SECURITY, json={
             "principal_id": "demo-guest", "source_id": "demo-github", "search": True, "read": False,
         })
@@ -202,7 +202,9 @@ class DemoTests(unittest.TestCase):
         definition = RuleInput(name="Код поставки", pattern=r"QZ-[0-9]{2}-[A-Z]{2}-[0-9]{2}", label="DELIVERY_CODE")
         rule = definition.model_dump()
         result = self.client.post(BASE + "/admin/rules/test", headers=SECURITY, json={"rule": rule, "text": "  " + test_value})
-        self.assertEqual(result.json(), {"output": "  [DELIVERY_CODE]", "matches": [[2, 13]], "count": 1})
+        self.assertEqual({key: result.json()[key] for key in ("output", "matches", "count")},
+                         {"output": "  [DELIVERY_CODE]", "matches": [[2, 13]], "count": 1})
+        self.assertTrue(result.json()["warnings"])
         invalid = self.client.post(BASE + "/admin/rules/test", headers=SECURITY, json={"rule": {**rule, "pattern": "["}, "text": "not-logged"})
         self.assertEqual(invalid.status_code, 422)
         self.assertNotIn("not-logged", invalid.text)
@@ -313,17 +315,15 @@ class PrivateModeTests(unittest.TestCase):
 
         def connector(request):
             remote_calls.append(request)
-            self.assertEqual(request.headers["Authorization"], f"Bearer {token}")
-            self.assertEqual(request.url.params["includeTabsContent"], "true")
-            self.assertEqual(request.url.host, "docs.googleapis.com")
+            self.assertEqual(request.headers["Authorization"], f"OAuth {token}")
             if not authorized:
                 return httpx.Response(401)
-            return httpx.Response(200, json={
-                "title": "Справочник орбиты",
-                "tabs": [{"documentTab": {"body": {"content": [{"paragraph": {"elements": [
-                    {"textRun": {"content": f"Справочник орбиты. Для проверки используйте контакт {test_contact}."}},
-                ]}}]}}}],
-            })
+            if request.url.host == "downloader.disk.yandex.ru":
+                return httpx.Response(200, content=(f"Справочник орбиты. Для проверки используйте контакт {test_contact}.").encode())
+            self.assertEqual(request.url.host, "cloud-api.yandex.net")
+            if request.url.path.endswith("/download"):
+                return httpx.Response(200, json={"href": "https://downloader.disk.yandex.ru/orbit"})
+            return httpx.Response(200, json={"name": "Справочник орбиты.txt", "type": "file", "size": 200})
 
         def model(request):
             raw = request.content.decode()
@@ -347,16 +347,18 @@ class PrivateModeTests(unittest.TestCase):
         headers = {"X-API-Key": settings.admin_key}
         self.assertEqual(client.get(BASE + "/demo").json(), {"enabled": False, "presets": []})
         source = client.post(BASE + "/admin/sources", headers=headers, json={
-            "kind": "google_docs", "name": "Справочник", "document_ids": ["docs-orbit-test"],
+            "kind": "yandex_disk", "name": "Справочник", "document_ids": ["disk:/orbit.txt"],
         }).json()
         path = BASE + "/admin/sources/" + source["id"]
         self.assertEqual(client.post(path + "/sync", headers=headers, json={"token": token}).status_code, 200)
-        self.assertEqual(len(remote_calls), 1)
+        self.assertEqual(len(remote_calls), 3)
         self.assertEqual(client.get(BASE + "/catalog", headers=headers).json(), [])
+        reader = client.post(BASE + "/admin/principals", headers=headers, json={"name": "Reader", "role": "user"}).json()
+        reader_headers = {"X-API-Key": reader["api_key"]}
         self.assertEqual(client.put(BASE + "/admin/access", headers=headers, json={
-            "source_id": source["id"], "principal_id": "admin", "search": True, "read": True,
+            "source_id": source["id"], "principal_id": reader["id"], "search": True, "read": True,
         }).status_code, 204)
-        result = client.post(BASE + "/answer", headers=headers, json={"query": "Контакт орбиты " + test_contact})
+        result = client.post(BASE + "/answer", headers=reader_headers, json={"query": "Контакт орбиты " + test_contact})
         self.assertEqual(result.status_code, 200)
         body = result.json()
         self.assertEqual(body["model"], "sample-chat")
@@ -371,7 +373,7 @@ class PrivateModeTests(unittest.TestCase):
         sources = client.get(BASE + "/admin/sources", headers=headers).json()
         self.assertEqual(sources[0]["status"], "error")
         self.assertTrue(sources[0]["last_sync"])
-        document = client.get(BASE + "/documents/" + body["citations"][0]["document_id"], headers=headers)
+        document = client.get(BASE + "/documents/" + body["citations"][0]["document_id"], headers=reader_headers)
         self.assertEqual(document.status_code, 200)
         self.assertIn("[EMAIL]", document.json()["text"])
 
@@ -383,11 +385,13 @@ class ParsingAndMaskingTests(unittest.TestCase):
         for filename in ("large.txt", "large.md", "large.html"):
             with self.subTest(filename=filename):
                 self.assertEqual(parse_file(filename, text.encode()), text)
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
-            "title": "Большой документ",
-            "body": {"content": [{"paragraph": {"elements": [{"textRun": {"content": text}}]}}]},
-        }))
-        documents = load_remote("google_docs", {"document_ids": ["large-document"]}, "test-token", transport)
+        def source(request):
+            if request.url.host == "downloader.disk.yandex.ru":
+                return httpx.Response(200, content=text.encode())
+            if request.url.path.endswith("/download"):
+                return httpx.Response(200, json={"href": "https://downloader.disk.yandex.ru/large"})
+            return httpx.Response(200, json={"name": "large.txt", "type": "file", "size": len(text.encode())})
+        documents = load_remote("yandex_disk", {"document_ids": ["disk:/large.txt"]}, "test-token", httpx.MockTransport(source))
         self.assertEqual(documents[0].text, text)
 
     def test_pdf_docx_html_keep_text_and_structure(self):

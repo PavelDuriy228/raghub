@@ -1,5 +1,6 @@
 import base64
 import binascii
+import hashlib
 import io
 import json
 import re
@@ -7,7 +8,7 @@ import zipfile
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 from defusedxml.ElementTree import fromstring
@@ -20,21 +21,9 @@ MAX_FILE_BYTES = 5 * 1024 * 1024
 UPLOAD_SUFFIXES = {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}
 REPO_SUFFIXES = {
     ".md", ".txt", ".html", ".htm", ".rst", ".adoc", ".py", ".ts", ".js", ".go",
-    ".java", ".yaml", ".yml", ".json", ".toml", ".sql", ".rs", ".sh",
+    ".java", ".yaml", ".yml", ".json", ".toml", ".sql", ".rs", ".sh", ".ipynb",
 }
 SHA = re.compile(r"[a-f0-9]{40,64}")
-DOC_ID = re.compile(r"[A-Za-z0-9_-]{4,150}")
-DRIVE_PATH = re.compile(r"/(?:file|document)/(?:u/\d+/)?d/([^/]+)(?:/.*)?")
-DRIVE_API = "https://www.googleapis.com/drive/v3/files"
-GOOGLE_DOCUMENT = "application/vnd.google-apps.document"
-DRIVE_SUFFIXES = {
-    "application/pdf": ".pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-    "text/plain": ".txt",
-    "text/markdown": ".md",
-    "text/x-markdown": ".md",
-    "text/html": ".html",
-}
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,149}")
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -51,6 +40,7 @@ class RawDocument:
     title: str
     text: str
     url: str | None = None
+    content_hash: str | None = None
 
 
 def http_link(value: str) -> str | None:
@@ -145,6 +135,42 @@ def docx_text(data: bytes) -> str:
         return "\n\n".join(lines)
 
 
+def notebook_text(data: bytes) -> str:
+    """Extract notebook cells and text outputs without executing code or reading images."""
+    notebook = json.loads(data.decode("utf-8-sig"))
+    if not isinstance(notebook, dict) or notebook.get("nbformat") != 4 or not isinstance(notebook.get("cells"), list):
+        raise ConnectorError("Поддерживаются ноутбуки Jupyter формата nbformat 4.")
+
+    def text(value):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list) and all(isinstance(part, str) for part in value):
+            return "".join(value)
+        raise ConnectorError("В ноутбуке Jupyter некорректный текст ячейки.")
+
+    parts = []
+    for cell in notebook["cells"]:
+        if cell.get("cell_type") not in {"markdown", "code", "raw"}:
+            continue
+        content = text(cell.get("source", ""))
+        if content.strip():
+            parts.append(content)
+        if cell["cell_type"] == "code":
+            for output in cell.get("outputs", []):
+                if output.get("output_type") == "stream":
+                    parts.append(text(output.get("text", "")))
+                elif output.get("output_type") in {"execute_result", "display_data"}:
+                    values = output.get("data", {})
+                    if "text/plain" in values:
+                        parts.append(text(values["text/plain"]))
+                    elif "text/html" in values:
+                        parser = HTMLText()
+                        parser.feed(text(values["text/html"]))
+                        parser.close()
+                        parts.append("".join(parser.parts))
+    return "\n\n".join(parts)
+
+
 def parse_file(filename: str, data: bytes, *, repository=False) -> str:
     suffix = PurePosixPath(filename.lower()).suffix
     if suffix not in (REPO_SUFFIXES if repository else UPLOAD_SUFFIXES):
@@ -152,7 +178,9 @@ def parse_file(filename: str, data: bytes, *, repository=False) -> str:
     if not data or len(data) > MAX_FILE_BYTES:
         raise ConnectorError("Размер файла должен быть от 1 байта до 5 МБ.")
     try:
-        if suffix == ".docx":
+        if suffix == ".ipynb":
+            text = notebook_text(data)
+        elif suffix == ".docx":
             text = docx_text(data)
         elif suffix == ".pdf":
             reader = PdfReader(io.BytesIO(data))
@@ -184,46 +212,31 @@ def uploaded_document(filename: str, data: bytes) -> RawDocument:
     return RawDocument(name, name, parse_file(name, data))
 
 
-def connector_config(source: SourceInput) -> dict:
+ENTERPRISE_KINDS = {"jira", "confluence", "gitlab", "internal_api"}
+
+
+def connector_config(source: SourceInput, allowed_origins=()) -> dict:
+    if source.kind in ENTERPRISE_KINDS:
+        from .enterprise_connectors import enterprise_config
+        return enterprise_config(source, allowed_origins)
     if source.kind == "upload":
         return {}
-    if source.kind == "google_docs":
-        ids = list(dict.fromkeys(source.document_ids))
-        if not ids or not all(DOC_ID.fullmatch(doc_id) for doc_id in ids):
-            raise ConnectorError("Укажите от 1 до 12 идентификаторов Google Docs.")
-        return {"document_ids": ids}
-    if source.kind == "google_drive":
-        ids = list(dict.fromkeys(drive_file_id(value) for value in source.document_ids))
+    if source.kind == "notion":
+        from .notion import page_id
+        ids = list(dict.fromkeys(page_id(value) for value in source.document_ids))
         if not ids:
-            raise ConnectorError("Выберите хотя бы один файл или вставьте ссылку Google Drive.")
+            raise ConnectorError("Укажите от 1 до 12 ссылок или ID страниц Notion.")
+        return {"document_ids": ids}
+    if source.kind == "yandex_disk":
+        ids = list(dict.fromkeys(disk_reference(value) for value in source.document_ids))
+        if not ids:
+            raise ConnectorError("Выберите от 1 до 12 файлов Яндекс Диска.")
         return {"document_ids": ids}
     if not REPO.fullmatch(source.repository) or source.repository.split("/")[-1] in {".", ".."}:
         raise ConnectorError("Укажите репозиторий в формате owner/repository.")
     if source.ref and (not REF.fullmatch(source.ref) or ".." in source.ref):
         raise ConnectorError("Укажите корректную ветку, тег или SHA.")
     return {"repository": source.repository, "ref": source.ref}
-
-
-def drive_file_id(value: str) -> str:
-    if len(value) > 1024:
-        raise ConnectorError("Ссылка Google Drive слишком длинная.")
-    if DOC_ID.fullmatch(value):
-        return value
-    try:
-        url = urlsplit(value)
-        if url.scheme == "https" and url.netloc in {"drive.google.com", "docs.google.com"}:
-            path = DRIVE_PATH.fullmatch(url.path)
-            if path:
-                file_id = path[1]
-            elif url.netloc == "drive.google.com" and url.path == "/open":
-                file_id = parse_qs(url.query).get("id", [""])[0]
-            else:
-                file_id = ""
-            if DOC_ID.fullmatch(file_id):
-                return file_id
-    except ValueError:
-        pass
-    raise ConnectorError("Укажите ссылку или ID файла Google Drive. Ссылки на папки не поддерживаются.")
 
 
 def get_body(client: httpx.Client, url: str, limit: int, **kwargs) -> bytes:
@@ -254,137 +267,124 @@ def get_json(client: httpx.Client, url: str, **kwargs) -> dict:
         raise ConnectorError("Источник вернул неожиданный формат данных.") from None
 
 
-def google_text(blocks: list, depth=0) -> str:
-    if depth > 24:
-        raise ConnectorError("Слишком глубокая вложенность в документе.")
-    lines = []
-    for block in blocks:
-        if "paragraph" in block:
-            parts = []
-            for element in block["paragraph"].get("elements", []):
-                run = element.get("textRun", {})
-                parts.append(run.get("content", ""))
-                if link := http_link(run.get("textStyle", {}).get("link", {}).get("url", "")):
-                    parts.append(f" ({link})")
-            lines.append("".join(parts).rstrip())
-        elif "table" in block:
-            for row in block["table"].get("tableRows", []):
-                cells = [google_text(cell.get("content", []), depth + 1).replace("\n", " ") for cell in row.get("tableCells", [])]
-                lines.append(" | ".join(cells))
-        elif "tableOfContents" in block:
-            lines.append(google_text(block["tableOfContents"].get("content", []), depth + 1))
-    return "\n".join(lines)
+DISK_API = "https://cloud-api.yandex.net/v1/disk"
+PUBLIC_HOSTS = {"disk.yandex.ru", "disk.yandex.com", "disk.yandex.net", "yadi.sk"}
 
 
-def google_tabs(tabs: list, depth=0) -> list[str]:
-    if depth > 24:
-        raise ConnectorError("Слишком глубокая вложенность вкладок.")
-    sections = []
-    for tab in tabs:
-        title = tab.get("tabProperties", {}).get("title", "")
-        text = google_text(tab.get("documentTab", {}).get("body", {}).get("content", []))
-        if text.strip():
-            sections.append(f"{title}\n{text}" if title else text)
-        sections.extend(google_tabs(tab.get("childTabs", []), depth + 1))
-    return sections
+def disk_reference(value: str) -> str:
+    """Accept paths on the user's Disk or public file links, never arbitrary URLs."""
+    value = value.strip()
+    if not value or len(value) > 2048 or any(ord(char) < 32 for char in value) or "\\" in value:
+        raise ConnectorError("Укажите путь disk:/Папка/файл.txt или публичную ссылку Яндекс Диска.")
+    if value.startswith("https://"):
+        try:
+            url = urlsplit(value)
+            port = url.port
+        except ValueError:
+            raise ConnectorError("Некорректная ссылка Яндекс Диска.") from None
+        if url.hostname not in PUBLIC_HOSTS or url.username or url.password or port not in {None, 443}:
+            raise ConnectorError("Поддерживаются только ссылки Яндекс Диска.")
+        if re.fullmatch(r"/[di]/[A-Za-z0-9_-]+/?", url.path):
+            return f"https://{url.hostname}{url.path.rstrip('/')}"
+        if url.hostname != "yadi.sk" and url.path.startswith("/client/disk/"):
+            value = "disk:" + unquote(url.path[len("/client/disk"):])
+        else:
+            raise ConnectorError("Укажите публичную ссылку на файл или путь disk:/Папка/файл.txt.")
+    if value.startswith("/"):
+        value = "disk:" + value
+    if (not value.startswith("disk:/") or value == "disk:/"
+            or any(part in {".", ".."} for part in value[6:].split("/"))):
+        raise ConnectorError("Укажите полный путь к файлу на Диске, например disk:/Документы/план.docx.")
+    return value
 
 
-class GoogleDocs:
-    def load(self, client: httpx.Client, config: dict, token: str) -> list[RawDocument]:
-        if not token and not config.get("fixture"):
-            raise ConnectorError("Для Google Docs нужен OAuth-токен с правом чтения.")
-        result = []
-        for doc_id in config["document_ids"]:
-            raw = get_json(
-                client, f"https://docs.googleapis.com/v1/documents/{doc_id}",
-                params={"includeTabsContent": "true"},
-                headers={"Authorization": f"Bearer {token}"} if token else {},
-            )
-            sections = google_tabs(raw.get("tabs", [])) or [google_text(raw.get("body", {}).get("content", []))]
-            result.append(RawDocument(
-                doc_id, raw.get("title", "Google Docs"), clean_text("\n\n".join(sections)),
-                f"https://docs.google.com/document/d/{doc_id}/edit",
-            ))
-        return result
-
-
-def drive_filename(name, mime_type):
-    if not isinstance(name, str) or not name:
-        return None
-    if mime_type.startswith("application/vnd.google-apps."):
-        return None
-    if PurePosixPath(name.lower()).suffix in UPLOAD_SUFFIXES:
-        return name
-    suffix = DRIVE_SUFFIXES.get(mime_type)
-    return name + suffix if suffix else None
-
-
-def drive_headers(token):
+def disk_headers(token: str) -> dict:
     if not token:
-        raise ConnectorError("Войдите через Google, чтобы импортировать файлы с Диска.")
-    return {"Authorization": f"Bearer {token}"}
+        raise ConnectorError("Войдите через Яндекс или передайте OAuth-токен для чтения личных файлов.")
+    return {"Authorization": f"OAuth {token}"}
 
 
-def list_drive_files(token: str, term: str, transport=None):
-    supported = [GOOGLE_DOCUMENT, *DRIVE_SUFFIXES, "application/octet-stream"]
-    query = "trashed = false and (" + " or ".join(f"mimeType = '{mime}'" for mime in supported) + ")"
-    if term:
-        escaped = term.replace("\\", "\\\\").replace("'", "\\'")
-        query += f" and name contains '{escaped}'"
+def disk_filename(item: dict) -> str | None:
+    name = item.get("name")
+    if not isinstance(name, str) or not name or PurePosixPath(name.lower()).suffix not in UPLOAD_SUFFIXES:
+        return None
+    return name
+
+
+def list_disk_files(token: str, term: str, transport=None, offset=0):
     with httpx.Client(transport=transport, timeout=12, trust_env=False, follow_redirects=False) as client:
-        data = get_json(client, DRIVE_API, headers=drive_headers(token), params={
-            "q": query,
-            "fields": "files(id,name,mimeType)",
-            "orderBy": "modifiedTime desc",
-            "pageSize": 40,
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
+        data = get_json(client, DISK_API + "/resources/files", headers=disk_headers(token), params={
+            "limit": 100, "offset": offset,
+            "fields": "items.name,items.path,items.type,items.size,limit,offset",
         })
-    files = data.get("files", [])
-    if not isinstance(files, list):
-        raise ConnectorError("Google Drive вернул неожиданный список файлов.")
+    items = data.get("items")
+    if not isinstance(items, list):
+        raise ConnectorError("Яндекс Диск вернул неожиданный список файлов.")
     result = []
-    for item in files:
-        if not isinstance(item, dict):
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") != "file" or not disk_filename(item):
             continue
-        uid, name, mime_type = item.get("id"), item.get("name"), item.get("mimeType")
-        if not isinstance(uid, str) or not DOC_ID.fullmatch(uid) or not isinstance(mime_type, str):
+        path = item.get("path")
+        if not isinstance(path, str) or not path.startswith("disk:/"):
             continue
-        if isinstance(name, str) and name and (mime_type == GOOGLE_DOCUMENT or drive_filename(name, mime_type)):
-            result.append({"id": uid, "name": name[:240], "google_doc": mime_type == GOOGLE_DOCUMENT})
-    return result
+        if term.casefold() in item["name"].casefold():
+            result.append({"id": disk_reference(path), "name": item["name"][:240]})
+    return {"items": result, "next_offset": offset + len(items) if len(items) == 100 else None}
 
 
-class GoogleDrive:
+def disk_download(client: httpx.Client, href: str, headers=None) -> bytes:
+    # Only send the Disk token to validated Yandex storage URLs, including redirects.
+    for _ in range(5):
+        url = urlsplit(href)
+        host = url.hostname or ""
+        if (url.scheme != "https" or url.username or url.password or url.port not in {None, 443}
+                or not any(host == domain or host.endswith("." + domain)
+                           for domain in ("yandex.ru", "yandex.net", "yandex.com", "yandexdisk.net"))):
+            raise ConnectorError("Яндекс Диск вернул недопустимую ссылку скачивания.")
+        try:
+            with client.stream("GET", href, headers=headers or {}) as response:
+                if response.is_redirect:
+                    href = urljoin(href, response.headers.get("location", ""))
+                    continue
+                if response.status_code in {401, 403, 404}:
+                    raise ConnectorError("Ссылка скачивания недоступна. Повторите синхронизацию.")
+                response.raise_for_status()
+                content = bytearray()
+                for part in response.iter_bytes():
+                    content.extend(part)
+                    if len(content) > MAX_FILE_BYTES:
+                        raise ConnectorError("Файл Яндекс Диска превышает 5 МБ.")
+                return bytes(content)
+        except httpx.HTTPError:
+            raise ConnectorError("Не удалось скачать файл Яндекс Диска.") from None
+    raise ConnectorError("Слишком много перенаправлений при скачивании файла.")
+
+
+class YandexDisk:
     def load(self, client: httpx.Client, config: dict, token: str) -> list[RawDocument]:
-        headers = drive_headers(token)
         result = []
-        for file_id in config["document_ids"]:
-            url = f"{DRIVE_API}/{file_id}"
-            item = get_json(client, url, headers=headers, params={
-                "fields": "name,mimeType,size,trashed,capabilities(canDownload)",
-                "supportsAllDrives": "true",
-            })
-            if item.get("trashed"):
-                raise ConnectorError("Файл Google Drive находится в корзине.")
-            if item["mimeType"] == GOOGLE_DOCUMENT:
-                result.extend(GoogleDocs().load(client, {"document_ids": [file_id]}, token))
-                continue
-            name, mime_type = item["name"][:240], item["mimeType"]
-            filename = drive_filename(name, mime_type)
+        for value in config["document_ids"]:
+            reference = disk_reference(value)
+            public = reference.startswith("https://")
+            endpoint = DISK_API + ("/public/resources" if public else "/resources")
+            params = {"public_key" if public else "path": reference}
+            headers = {} if public else disk_headers(token)
+            item = get_json(client, endpoint, params=params, headers=headers)
+            if item.get("type") != "file":
+                raise ConnectorError("Выберите отдельный файл Яндекс Диска. Импорт папок не поддерживается.")
+            filename = disk_filename(item)
             if not filename:
-                raise ConnectorError("Выберите Google Docs, PDF, DOCX, Markdown, TXT или HTML.")
-            if item.get("capabilities", {}).get("canDownload") is False:
-                raise ConnectorError("Google Drive запретил скачивание содержимого файла.")
+                raise ConnectorError("Выберите PDF, DOCX, Markdown, TXT или HTML. Документ редактора сохраните в DOCX или PDF.")
             if int(item.get("size", 0)) > MAX_FILE_BYTES:
-                raise ConnectorError("Файл Google Drive превышает 5 МБ.")
-            data = get_body(client, url, MAX_FILE_BYTES, headers=headers, params={
-                "alt": "media",
-                "supportsAllDrives": "true",
-            })
-            result.append(RawDocument(
-                file_id, name, parse_file(filename, data), f"https://drive.google.com/file/d/{file_id}/view",
-            ))
+                raise ConnectorError("Файл Яндекс Диска превышает 5 МБ.")
+            link = get_json(client, endpoint + "/download", params=params, headers=headers)
+            href = link["href"]
+            if not isinstance(href, str):
+                raise ConnectorError("Яндекс Диск вернул неверную ссылку скачивания.")
+            content = disk_download(client, href, headers)
+            citation_url = reference if public else "https://disk.yandex.ru/client/disk" + quote(reference[5:], safe="/")
+            result.append(RawDocument(reference, filename[:240], parse_file(filename, content), citation_url,
+                                      hashlib.sha256(content).hexdigest()))
         return result
 
 
@@ -422,7 +422,8 @@ class GitHub:
                 text = parse_file(path, data, repository=True)
             except ConnectorError:
                 continue
-            result.append(RawDocument(path, path, text, f"https://github.com/{repo}/blob/{commit_sha}/{quote(path)}"))
+            result.append(RawDocument(path, path, text, f"https://github.com/{repo}/blob/{commit_sha}/{quote(path)}",
+                                      hashlib.sha256(data).hexdigest()))
         return result
 
     @staticmethod
@@ -435,13 +436,20 @@ class GitHub:
         )
 
 
-CONNECTORS = {"google_docs": GoogleDocs(), "google_drive": GoogleDrive(), "github": GitHub()}
+CONNECTORS = {"yandex_disk": YandexDisk(), "github": GitHub()}
 
 
-def load_remote(kind: str, config: dict, token: str, transport=None) -> list[RawDocument]:
+def load_remote(kind: str, config: dict, token: str, transport=None, *, allowed_origins=()) -> list[RawDocument]:
     try:
         with httpx.Client(transport=transport, timeout=12, trust_env=False, follow_redirects=False) as client:
-            documents = CONNECTORS[kind].load(client, config, token)
-    except (TypeError, KeyError, ValueError, binascii.Error):
+            if kind == "notion":
+                from .notion import Notion
+                documents = Notion().load(client, config, token)
+            elif kind in ENTERPRISE_KINDS:
+                from .enterprise_connectors import ENTERPRISE_CONNECTORS
+                documents = ENTERPRISE_CONNECTORS[kind].load(client, config, token, allowed_origins)
+            else:
+                documents = CONNECTORS[kind].load(client, config, token)
+    except (TypeError, KeyError, ValueError, AttributeError, OverflowError, binascii.Error):
         raise ConnectorError("Источник вернул неожиданный формат данных.") from None
     return [doc for doc in documents if doc.text]

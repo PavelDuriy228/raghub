@@ -13,8 +13,8 @@ from .config import Settings
 from .policy import HubError
 
 
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
-GOOGLE_SESSION_COOKIE = "raghub_google_session"
+DISK_SCOPE = "cloud_api:disk.read"
+YANDEX_SESSION_COOKIE = "raghub_yandex_session"
 SESSION_COOKIE_PATH = "/api/v1/admin"
 CONSENT_TTL = 300
 MAX_SESSION_TTL = 3600
@@ -37,8 +37,8 @@ class AccessToken:
     expires: float
 
 
-class GoogleOAuth:
-    """Keep Google access tokens bound to one Hub principal and browser."""
+class YandexOAuth:
+    """Keep Яндекс access tokens bound to one Hub principal and browser."""
 
     def __init__(self, settings: Settings, transport=None):
         self.settings = settings
@@ -49,7 +49,7 @@ class GoogleOAuth:
 
     @property
     def origin(self):
-        url = urlsplit(self.settings.google_redirect_uri)
+        url = urlsplit(self.settings.yandex_redirect_uri)
         return f"{url.scheme}://{url.netloc}"
 
     def _purge(self):
@@ -61,20 +61,20 @@ class GoogleOAuth:
         with self._lock:
             self._purge()
             return {
-                "configured": self.settings.google_configured,
+                "configured": self.settings.yandex_configured,
                 "connected": (principal_id, browser_id) in self._tokens,
                 "pending": any(
                     (consent.principal_id, consent.browser_id) == (principal_id, browser_id)
                     for consent in self._pending.values()
                 ),
-                "origin": self.origin if self.settings.google_configured else None,
+                "origin": self.origin if self.settings.yandex_configured else None,
             }
 
     def start(self, principal_id: str, browser_id: str, request_origin: str):
-        if not self.settings.google_configured:
-            raise HubError(503, "OAuth-клиент Google ещё не настроен.")
+        if not self.settings.yandex_configured:
+            raise HubError(503, "OAuth-клиент Яндекс ещё не настроен.")
         if request_origin != self.origin:
-            raise HubError(422, "Откройте RAG Hub по адресу " + self.origin + " для входа в Google.")
+            raise HubError(422, "Откройте RAG Hub по адресу " + self.origin + " для входа в Яндекс.")
         if not NONCE.fullmatch(browser_id):
             browser_id = secrets.token_urlsafe(32)
         state = secrets.token_urlsafe(32)
@@ -89,20 +89,19 @@ class GoogleOAuth:
                 raise HubError(429, "Слишком много попыток входа. Повторите позже.")
             self._pending[state] = Consent(principal_id, browser_id, verifier, monotonic() + CONSENT_TTL)
         query = urlencode({
-            "client_id": self.settings.google_client_id,
-            "redirect_uri": self.settings.google_redirect_uri,
+            "client_id": self.settings.yandex_client_id,
+            "redirect_uri": self.settings.yandex_redirect_uri,
             "response_type": "code",
-            "scope": DRIVE_SCOPE,
+            "scope": DISK_SCOPE,
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "access_type": "online",
-            "prompt": "select_account",
+            "force_confirm": "yes",
         })
-        return "https://accounts.google.com/o/oauth2/v2/auth?" + query, browser_id
+        return "https://oauth.yandex.ru/authorize?" + query, browser_id
 
     def complete(self, state: str, browser_id: str, code: str, error: bool) -> bool:
-        if not self.settings.google_configured or not NONCE.fullmatch(state) or not NONCE.fullmatch(browser_id):
+        if not self.settings.yandex_configured or not NONCE.fullmatch(state) or not NONCE.fullmatch(browser_id):
             return False
         with self._lock:
             self._purge()
@@ -132,13 +131,12 @@ class GoogleOAuth:
     def _exchange(self, code: str, verifier: str) -> AccessToken | None:
         try:
             with httpx.Client(timeout=12, trust_env=False, transport=self.transport) as client:
-                response = client.post("https://oauth2.googleapis.com/token", data={
-                    "client_id": self.settings.google_client_id,
-                    "client_secret": self.settings.google_client_secret,
+                response = client.post("https://oauth.yandex.ru/token", data={
+                    "client_id": self.settings.yandex_client_id,
+                    "client_secret": self.settings.yandex_client_secret,
                     "code": code,
                     "code_verifier": verifier,
                     "grant_type": "authorization_code",
-                    "redirect_uri": self.settings.google_redirect_uri,
                 })
                 response.raise_for_status()
                 data = response.json()
@@ -146,7 +144,7 @@ class GoogleOAuth:
             duration = min(int(data["expires_in"]), MAX_SESSION_TTL)
             if (
                 data.get("token_type", "").lower() != "bearer"
-                or DRIVE_SCOPE not in data.get("scope", DRIVE_SCOPE).split()
+                or DISK_SCOPE not in data.get("scope", DISK_SCOPE).split()
                 or not isinstance(token, str) or not 1 <= len(token) <= 4096
                 or any(char.isspace() for char in token) or duration <= 0
             ):
@@ -160,7 +158,7 @@ class GoogleOAuth:
             self._purge()
             token = self._tokens.get((principal_id, browser_id))
         if token is None:
-            raise HubError(409, "Войдите через Google, чтобы продолжить.")
+            raise HubError(409, "Войдите через Яндекс, чтобы продолжить.")
         return token.value
 
     def disconnect(self, principal_id: str, browser_id: str):

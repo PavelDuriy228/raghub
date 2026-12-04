@@ -1,0 +1,109 @@
+%PDF-1.3
+%‚„œ”
+1 0 obj
+<<
+/Producer (pypdf)
+/Title (Beacon Release Readiness Report)
+/Author (RAG Hub synthetic QA)
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 2
+/Kids [ 4 0 R 5 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+>>
+endobj
+4 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 595 842 ]
+/Parent 2 0 R
+/Contents <<
+/Length 455
+>>
+stream
+BT /F1 12 Tf 48 785 Td 18 TL
+(Beacon Release Readiness Report) Tj
+T*
+(Fictional test data for RAG Hub. This is not a real production policy.) Tj
+T*
+() Tj
+T*
+(Release: Atlas 2.4, project Beacon.) Tj
+T*
+(Release window: Tuesday, 09:00-10:00 UTC.) Tj
+T*
+(Rollback is required if the 5xx error rate exceeds 2% for 5 minutes.) Tj
+T*
+(The release owner is the Quality Engineering team.) Tj
+T*
+(All 12 critical smoke scenarios must pass before deployment.) Tj
+ET
+endstream
+>>
+endobj
+5 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 595 842 ]
+/Parent 2 0 R
+/Contents <<
+/Length 390
+>>
+stream
+BT /F1 12 Tf 48 785 Td 18 TL
+(Beacon - Verification Checklist) Tj
+T*
+(Before deployment: verify the backup and record the previous image tag.) Tj
+T*
+(After deployment: check authentication, search, citations and access denial.) Tj
+T*
+(After rollback: repeat the smoke scenarios and record the incident summary.) Tj
+T*
+(The report contains English text to test multilingual retrieval.) Tj
+ET
+endstream
+>>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000126 00000 n 
+0000000191 00000 n 
+0000000240 00000 n 
+0000000906 00000 n 
+trailer
+<<
+/Size 6
+/Root 3 0 R
+/Info 1 0 R
+>>
+startxref
+1507
+%%EOF

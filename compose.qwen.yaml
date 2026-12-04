@@ -1,9 +1,11 @@
 # Start Ollama on the host, then run: ollama pull qwen2.5:7b-instruct
 services:
   app:
-    environment:
+    environment: &qwen-environment
       RAGHUB_MODEL_URL: http://host.docker.internal:11434/v1
       RAGHUB_CHAT_MODEL: qwen2.5:7b-instruct
       RAGHUB_EMBEDDING_MODEL: bge-m3:latest
       RAGHUB_REASONING_EFFORT: ""
       RAGHUB_MODEL_TIMEOUT: "180"
+  source-checker:
+    environment: *qwen-environment
